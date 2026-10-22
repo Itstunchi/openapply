@@ -1,0 +1,6 @@
+node_modules
+dist
+.DS_Store
+*.log
+test/.tmp
+scripts/seed-candidates/local-slugs.json
