@@ -196,7 +196,8 @@ export function upsertJobs(jobs: NormalizedJob[]): number {
       url=excluded.url, apply_url=excluded.apply_url, department=excluded.department,
       employment_type=excluded.employment_type, salary_min=excluded.salary_min,
       salary_max=excluded.salary_max, salary_currency=excluded.salary_currency,
-      posted_at=COALESCE(excluded.posted_at, jobs.posted_at), last_seen=excluded.last_seen, open=1`);
+      posted_at=CASE WHEN jobs.ats = 'workday' AND jobs.posted_at < excluded.posted_at THEN jobs.posted_at
+        ELSE COALESCE(excluded.posted_at, jobs.posted_at) END, last_seen=excluded.last_seen, open=1`);
   let fresh = 0;
   d.exec("BEGIN");
   try {
@@ -242,6 +243,22 @@ export function closeMissing(ats: string, slug: string, seenIds: string[]): numb
   const rows = d.prepare("SELECT id, open FROM jobs WHERE ats = ? AND board_slug = ?").all(ats, slug) as Row[];
   const seen = new Set(seenIds);
   const gone = rows.filter(r => r.open && !seen.has(r.id));
+  if (!gone.length) return 0;
+  const upd = d.prepare("UPDATE jobs SET open = 0 WHERE id = ?");
+  d.exec("BEGIN");
+  try { for (const r of gone) upd.run(r.id); d.exec("COMMIT"); } catch (e) { d.exec("ROLLBACK"); throw e; }
+  return gone.length;
+}
+
+/**
+ * After a truncated board fetch (it saw only part of the board): close what no sync has seen since `before`.
+ * Returns how many closed.
+ */
+export function closeUnseenSince(ats: string, slug: string, before: string): number {
+  const d = getDb();
+  // same shape as closeMissing: `open = 1` stays out of the SQL so the planner keeps the board index
+  const rows = d.prepare("SELECT id, open, last_seen FROM jobs WHERE ats = ? AND board_slug = ?").all(ats, slug) as Row[];
+  const gone = rows.filter(r => r.open && r.last_seen < before);
   if (!gone.length) return 0;
   const upd = d.prepare("UPDATE jobs SET open = 0 WHERE id = ?");
   d.exec("BEGIN");
@@ -402,3 +419,5 @@ export function kvGetJson<T>(k: string): T | undefined {
   try { return v === undefined ? undefined : JSON.parse(v) as T; } catch { return undefined; }
 }
 export const kvSetJson = (k: string, v: unknown): void => kvSet(k, JSON.stringify(v));
+/** End time of the last sync over every board that mostly worked; single-board syncs and failed runs leave it alone. */
+export const LAST_FULL_SYNC_KEY = "lastFullSync";

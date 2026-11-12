@@ -29,7 +29,7 @@ Shared contracts (do not change signatures without the orchestrator): `src/types
 
 | Module | Files | Exports |
 |---|---|---|
-| Sources | `src/sources/{http,greenhouse,lever,ashby,workable,smartrecruiters,recruitee,remoteok,remotive,arbeitnow,hn,himalayas,jobicy,index}.ts`, `src/sync.ts`, `src/details.ts`, `src/discover.ts`, `src/text.ts` | see below |
+| Sources | `src/sources/{http,greenhouse,lever,ashby,workable,smartrecruiters,recruitee,workday,remoteok,remotive,arbeitnow,hn,himalayas,jobicy,index}.ts`, `src/sync.ts`, `src/details.ts`, `src/discover.ts`, `src/text.ts` | see below |
 | Board registry | `data/boards.json`, `scripts/seed-boards.ts` | bundled verified slugs |
 | Profile + tailoring | `src/profile.ts`, `src/resume-import.ts`, `src/match.ts`, `src/tailor.ts`, `src/truth.ts`, `src/render/{resume,cover}.ts`, `src/pdf.ts` | see below |
 | Apply engine | `src/apply/{browser,engine,detect,captcha,fieldmap}.ts`, `src/apply/adapters/{greenhouse,lever,ashby,generic}.ts`, `test/fixtures/ats/*.html` | see below |
@@ -75,7 +75,8 @@ export function htmlSnippet(html: string, maxChars: number, escaped?: boolean): 
 export function truncateWords(text: string, max: number): string;
 
 // src/discover.ts  (probe every board ATS for a company name, add hits to ~/.openapply/boards.json)
-export async function discoverCompany(name: string): Promise<Array<Board & { jobCount: number }>>;
+export async function discoverCompany(name: string): Promise<Array<Board & { jobCount: number }>>;   // a myworkdayjobs.com URL probes that one Workday board
+export function workdayBoardsFromIndex(): Board[];   // Workday boards linked from indexed postings (url, apply_url, text) that no board list names yet
 export function addUserBoards(boards: Board[]): void;
 ```
 
@@ -176,6 +177,7 @@ HTTP API (JSON, 127.0.0.1 only, default port 4646). The dashboard is a static pa
 | GET `/files/screenshots/:file` | | serves a screenshot PNG |
 | POST `/api/sync` | | starts a sync in background; `{ started: true }` |
 | GET `/api/sync` | | `{ running, lastReport? }` |
+| GET `/api/scoreboard` | | `strategyScoreboard()` (src/scoreboard.ts): weekly sends and conversations vs strategy.json targets, 48-hour flags, follow-ups, the lead companies, gate, milestones. Read-only: never writes strategy.json (no file = generic built-in defaults plus a warning); only `openapply scoreboard --init-config [file]` creates it. Also MCP `strategy_scoreboard` and CLI `openapply scoreboard [--json]` |
 
 Job ids contain `:` and must be `encodeURIComponent`-ed in paths.
 
@@ -214,6 +216,35 @@ export function assertNotDuplicate(jobId: string, force?: boolean): void;   // t
 `website.ts` `companyWebsite(job)`: Ashby boards ask Ashby's public `organizationFromHostedJobsPageName { publicWebsite }` once per board (kept
 in kv `website:ashby:<slug>`, a failed call is not kept); otherwise a domain in the posting's URL, apply URL or text whose label is the
 company's normalized name or its board slug. No match: no website (never a domain guessed from the name). Only GET `/api/jobs/:id` carries it.
+
+### Workday
+
+`src/sources/workday.ts` reads Workday career sites through the public CXS JSON endpoints the site itself calls. A board slug is
+`<tenant>.<wdN>/<site>` (`nvidia.wd5/NVIDIAExternalCareerSite` for https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite);
+`parseWorkdayUrl` turns any career-site, posting or CXS URL into one and `workdaySlugsIn` finds them in free text.
+
+- List: POST `https://<host>/wday/cxs/<tenant>/<site>/jobs` with `{ appliedFacets: {}, limit: 20, offset, searchText: "" }`. Workday
+  sends `total` only on the first page (later pages say 0) and many tenants report exactly 2000 however many they hold. At most 50
+  pages (1,000 roles, newest first); a list cut short by the cap, by the 2000 figure or by rows shifting between pages is marked
+  truncated, so sync does not close by absence there: it closes only rows no sync has seen for 7 days (`closeUnseenSince`, for any
+  truncated list). Rows carry title, path, location text and "Posted N Days Ago" only: the stored description is a stub
+  (`descriptionComplete: false`) that names no company. "3 Locations" becomes the path's main location plus "and 2 more".
+  "Posted 30+ Days Ago" maps to 30 days back, and a Workday row's stored `posted_at` only ever moves earlier on upsert, so the
+  label cannot drag a known date forward day by day.
+- Job id: `workday:<slug>:<anchor>`, the anchor being the posting path's last segment (`Senior-Engineer_JR2014725`); url
+  `https://<host>/<site>/job/<location>/<anchor>`. The company is the board entry's name (tenant name until then).
+- Full posting: GET `https://<host>/wday/cxs/<tenant>/<site>/job/<location>/<anchor>`, the stored url's path, which is what the
+  career site requests (details.ts; `job/<anchor>` only when the url has another shape). Description HTML to text plus
+  locations, time type and req id. A 404 closes the job.
+- Errors: a wrong site answers 404, a wrong host or tenant 422; both are NotFoundError. 429s go through getJson's backoff.
+- Politeness: every Workday request in the process waits on one gate, 400 ms apart (`OPENAPPLY_WORKDAY_GAP_MS`), so a sync's
+  Workday boards run one request at a time however wide the pool is.
+- Boards: `data/boards.json` key `workday` (written by `scripts/workday-probe.ts --write` from verified candidates; `seed-boards.ts`
+  keeps that key and skips Workday lines), `~/.openapply/boards.json`, or `discover_company` with the career-site URL (one list
+  request for the count; the company is the board list's name for that slug, else none, never the tenant label; only a
+  not-found answers "no board", other errors surface).
+- Forms: not filled. `inspectForm` and `fillForm` refuse a Workday job before any browser or pack is touched (per-employer accounts
+  and a multi-page wizard); the user applies in their own browser and records it.
 
 ### Lean index
 

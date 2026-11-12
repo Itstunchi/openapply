@@ -12,6 +12,10 @@ export interface Adapter {
   submit(page: Page): Promise<void>;
   /** Thank-you page / success message. */
   confirmSubmitted(page: Page): Promise<boolean>;
+  /** Only confirmSubmitted counts as success (no generic thank-you heuristics). */
+  strictSuccess?: boolean;
+  /** After submit: why the ATS rejected the submission it was sent (e.g. Lever's verification banner), or null. */
+  submitRejected?(page: Page): Promise<string | null>;
 }
 
 /** Selectors that describe one ATS's form layout to the shared scanner. */
@@ -215,7 +219,8 @@ async function fillChoice(loc: Locator, field: FormField, value: string): Promis
   if (isButtons) {
     const i = opts.indexOf(bestOption(opts, value) ?? "\u0000");
     if (i < 0) throw new Error(`no option matching "${value}"`);
-    await first.locator("button").nth(i).click();
+    const button = first.locator("button").nth(i);
+    if ((await button.getAttribute("aria-pressed")) !== "true") await button.click(); // clicking it again clears the answer
     return;
   }
   const picks = field.type === "checkbox" && opts.length <= 1
@@ -285,6 +290,12 @@ export interface AdapterSpec {
   successSel?: string;
   /** URL pattern of the success page. */
   successUrl?: RegExp;
+  /** Text visible only on the success state. */
+  successText?: RegExp;
+  /** See Adapter.strictSuccess. */
+  strictSuccess?: boolean;
+  /** See Adapter.submitRejected. */
+  submitRejected?(page: Page): Promise<string | null>;
   /** Comboboxes whose label matches are search-backed (Greenhouse School): the open menu shows only the first page of a huge list, so no options are recorded and the fill types the value to search. */
   searchLabel?: RegExp;
   /** Runs before scanning (e.g. hop into an embedded iframe URL). */
@@ -322,7 +333,10 @@ export function makeAdapter(spec: AdapterSpec): Adapter {
     async confirmSubmitted(page) {
       if (spec.successUrl?.test(page.url())) return true;
       if (spec.successSel && (await page.locator(spec.successSel).filter({ visible: true }).count())) return true;
+      if (spec.successText) return spec.successText.test(await page.locator("body").innerText({ timeout: 2000 }).catch(() => ""));
       return false;
     },
+    strictSuccess: spec.strictSuccess,
+    submitRejected: spec.submitRejected,
   };
 }

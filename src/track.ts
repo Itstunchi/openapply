@@ -1,4 +1,5 @@
 import { addEvent, getApplication, getJob, kvGetJson, kvSetJson, listApplications, listEvents, setApplication } from "./db.js";
+import { isLever } from "./apply/detect.js";
 import type { Application, ApplicationEvent, ApplicationStatus, Job, StoredFill } from "./types.js";
 
 export const STATUSES: ApplicationStatus[] = [
@@ -38,6 +39,16 @@ export function saveJob(jobId: string, notes?: string): Application {
   return app;
 }
 
+export const LEVER_NO_PROOF = "Marked submitted without Lever's confirmation (no /thanks page or \"Application submitted!\" seen by OpenApply). Check for Lever's confirmation email before counting it.";
+
+/** A hand-set "submitted" on a Lever job whose note does not cite the /thanks page: Lever may have refused it (verification banner). */
+function leverWithoutProof(jobId: string, prev: Application | undefined, note?: string): boolean {
+  const job = getJob(jobId);
+  if (!job || prev?.status === "submitted") return false;
+  if (job.ats !== "lever" && !isLever(job.applyUrl || job.url)) return false;
+  return !/\/thanks\b|application submitted!?/i.test(note ?? "");
+}
+
 export function updateStatus(jobId: string, status: ApplicationStatus, note?: string): Application {
   if (!STATUSES.includes(status)) throw new Error(`Unknown status "${status}". Use one of: ${STATUSES.join(", ")}`);
   if (status === "approved") throw new Error(`Cannot approve ${jobId} by setting a status: use approve with the confirmation code shown for the fill.`);
@@ -45,10 +56,16 @@ export function updateStatus(jobId: string, status: ApplicationStatus, note?: st
   const prev = getApplication(jobId);
   const patch: Partial<Application> = { status };
   if (status === "submitted" && !prev?.submittedAt) patch.submittedAt = new Date().toISOString();
-  const next = note ? appendNote(prev?.notes, note) : undefined;
-  if (next !== undefined) patch.notes = next;
+  const notes = [note, status === "submitted" && leverWithoutProof(jobId, prev, note) ? LEVER_NO_PROOF : undefined].filter((n): n is string => !!n);
+  const added: string[] = [];
+  let next = prev?.notes;
+  for (const n of notes) {
+    const after = appendNote(next, n);
+    if (after !== undefined) { next = after; added.push(n); }
+  }
+  if (added.length) patch.notes = next;
   const app = setApplication(jobId, patch);
-  if (next !== undefined) addEvent(jobId, "note", note);
+  for (const n of added) addEvent(jobId, "note", n);
   return app;
 }
 

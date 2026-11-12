@@ -76,6 +76,13 @@ test("voiceCheck catches cliches and generic letters", () => {
   const plain = "Globex runs its billing on a system you describe as brittle. At Beta Labs I rebuilt one like it and cut CI from 40 minutes to 9, so I know where those fail.\n\nOne gap: I have not run Go in production. I would close it by porting a small service in my first month.\n\nI would like to talk.";
   assert.deepEqual(voiceCheck(plain, "Globex"), []);
   assert.ok(voiceCheck("word ".repeat(80), "Globex").some(x => x.includes("never mentions Globex")));
+  // Lever's company is the title-cased board slug: "Initrodesystems 2" is named "Initrode" in a letter, never by the slug
+  const named = "Initrode reads checks for banks, and I built the intake side of the same problem at Beta Labs. ".repeat(6);
+  assert.deepEqual(voiceCheck(named, "Initrodesystems 2"), []);
+  assert.deepEqual(voiceCheck(named, "Initrode Systems"), []);
+  assert.ok(voiceCheck("word ".repeat(80), "Initrodesystems 2").some(x => x.includes("never mentions Initrodesystems 2")));
+  assert.ok(voiceCheck(("At Init Labs I built checks for banks. ").repeat(12), "Initrodesystems 2").some(x => x.includes("never mentions")), "a four-letter prefix is not a mention");
+  assert.ok(voiceCheck(("I read the systems side of banks. ").repeat(12), "Initrodesystems 2").some(x => x.includes("never mentions")), "a word that merely appears inside the slug is not a mention");
   assert.ok(voiceCheck("We spearheaded x. They spearheaded y.").some(x => x.includes("spearheaded")));
   assert.ok(voiceCheck("We use react, redux, and sagas. Also go, rust, and zig. Plus a, b, and c.").some(x => x.includes("three-item")));
 });

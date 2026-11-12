@@ -1,11 +1,13 @@
 /**
  * The employer's real application questions, read from the ATS's public form data instead of a browser, so a
- * pack can be written (and checked) against what the form will actually ask. Greenhouse and Ashby only; every
- * failure resolves undefined and callers fall back to guessing.
+ * pack can be written (and checked) against what the form will actually ask. Greenhouse and Ashby (APIs) and
+ * Lever (the public apply page's HTML); every failure resolves undefined and callers fall back to guessing.
  */
+import { isLever } from "./apply/detect.js";
 import { kvGetJson, kvSetJson } from "./db.js";
 import { postingId } from "./details.js";
-import { getJson, str } from "./sources/http.js";
+import { getJson, str, USER_AGENT } from "./sources/http.js";
+import { decodeEntities } from "./text.js";
 import type { FormField, Job } from "./types.js";
 
 const TTL_MS = 12 * 3600_000; // forms rarely change between drafting a pack and filling it; the fill reads the live form anyway
@@ -53,6 +55,54 @@ function ashby(d: any): FormField[] {
   return out;
 }
 
+const attr = (tag: string, name: string): string | undefined => tag.match(new RegExp(`\\s${name}\\s*=\\s*"([^"]*)"`, "i"))?.[1];
+const plain = (html: string) => decodeEntities(html.replace(/<[^>]+>/g, "")).replace(/[*✱]/g, "").replace(/\s+/g, " ").trim();
+
+/** Controls that belong to the applicant's profile, not the pack: the EEO and demographic surveys, GDPR consent. */
+const NOT_PACK = /^(eeo|surveysResponses|consent)\[/;
+
+/**
+ * Lever has no question API, so read the public apply page: one `application-question` block per question (the
+ * standard fields and every `cards[...]` custom question share the markup), plus the "Additional information"
+ * textarea (`comments`) when the posting has one. A block with controls but no readable label means a layout this
+ * reader does not know; give up (return nothing) rather than flag real questions as "Not on the form".
+ */
+function lever(html: string): FormField[] {
+  const form = html.match(/<form\b[^>]*\bid="application-form"[\s\S]*?<\/form>/i)?.[0] ?? "";
+  const out: FormField[] = [];
+  for (const chunk of form.split(/(?=<(?:li|div)\b[^>]*\bclass="(?:application-question|section)[\s"])/)) {
+    const controls = [...chunk.matchAll(/<select\b[^>]*>[\s\S]*?<\/select>|<(?:input|textarea)\b[^>]*>/gi)].map(m => m[0])
+      .filter(c => { const n = attr(c, "name"); return n && !NOT_PACK.test(n) && attr(c, "type")?.toLowerCase() !== "hidden"; });
+    const first = controls[0];
+    if (!first) continue;
+    const key = attr(first, "name")!;
+    const labelHtml = chunk.match(/\bclass="application-label[^"]*">([\s\S]*?)<div class="application-field/)?.[1] ?? "";
+    const label = plain(labelHtml) || (key === "comments" ? "Additional information" : "");
+    if (!label) return [];
+    const tag = first.match(/^<(\w+)/)![1].toLowerCase();
+    const kind = (attr(first, "type") ?? "text").toLowerCase();
+    const group = controls.filter(c => attr(c, "name") === key);
+    const options = tag === "select" ? [...first.matchAll(/<option\b[^>]*>([\s\S]*?)<\/option>/gi)].map(m => plain(m[1])).filter(Boolean)
+      : kind === "radio" || kind === "checkbox" ? group.filter(c => attr(c, "type")?.toLowerCase() === kind).map(c => plain(attr(c, "value") ?? "")).filter(Boolean) : [];
+    const type: FormField["type"] = tag === "textarea" ? "textarea" : tag === "select" || kind === "radio" ? "select" : kind === "checkbox" ? "checkbox"
+      : kind === "file" ? "file" : (["email", "tel", "url", "number", "date"] as const).find(t => t === kind) ?? "text";
+    const required = /class="required"/.test(labelHtml) || /\srequired(?=[\s=>/])/.test(first);
+    out.push({ key, label, type, required, ...(options.length ? { options } : {}) });
+  }
+  return out;
+}
+
+const leverApplyUrl = (job: Job) => {
+  const u = job.applyUrl || job.url;
+  return isLever(u) ? (/\/apply\/?$/.test(u) ? u : `${u.replace(/\/$/, "")}/apply`) : `https://jobs.lever.co/${job.boardSlug}/${encodeURIComponent(postingId(job))}/apply`;
+};
+
+async function getHtml(url: string, timeoutMs: number): Promise<string> {
+  const res = await fetch(url, { headers: { "User-Agent": USER_AGENT, Accept: "text/html" }, signal: AbortSignal.timeout(timeoutMs) });
+  if (!res.ok) throw new Error(`HTTP ${res.status} ${url}`);
+  return res.text();
+}
+
 async function fetchQuestions(job: Job): Promise<FormField[] | undefined> {
   const id = postingId(job);
   const opts = { retries: 0, timeoutMs: 8000 };
@@ -61,7 +111,8 @@ async function fetchQuestions(job: Job): Promise<FormField[] | undefined> {
     const body = { operationName: "ApiJobPosting", variables: { organizationHostedJobsPageName: job.boardSlug, jobPostingId: id }, query: ASHBY_QUERY };
     return ashby(await getJson<any>("https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobPosting", { ...opts, body }));
   }
-  return undefined; // Lever and the rest: no public question endpoint yet
+  if (job.ats === "lever") return lever(await getHtml(leverApplyUrl(job), opts.timeoutMs));
+  return undefined; // the rest: no public question source yet
 }
 
 /** The job's real form questions in form order, or undefined when they could not be read (never throws). Cached 12 hours. */

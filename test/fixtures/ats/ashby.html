@@ -62,10 +62,10 @@
     <div class="react-datepicker-wrapper"><div class="react-datepicker__input-container"><input type="text" placeholder="Pick date..." class="_input_gc9ve_28  _greedy_gc9ve_61 ashby-application-form-input-date" required="" value=""></div></div></div>
   <fieldset class="_container_1258i_28 _fieldEntry_1e3gg_28 ashby-application-form-input-radio-group">
     <label class="_heading_f7cvd_52 _label_1e3gg_42 ashby-application-form-question-title" for="f-pronouns">What pronouns would you like our team to use when addressing you?</label>
-    <div class="ashby-application-form-input-radio-group-option"><span><input type="radio" id="f-pronouns-0" name="f-pronouns"></span><label for="f-pronouns-0" class="ashby-application-form-input-radio-group-option-label">He/Him</label></div>
-    <div class="ashby-application-form-input-radio-group-option"><span><input type="radio" id="f-pronouns-1" name="f-pronouns"></span><label for="f-pronouns-1" class="ashby-application-form-input-radio-group-option-label">She/Her</label></div>
-    <div class="ashby-application-form-input-radio-group-option"><span><input type="radio" id="f-pronouns-2" name="f-pronouns"></span><label for="f-pronouns-2" class="ashby-application-form-input-radio-group-option-label">They/Them</label></div>
-    <div class="ashby-application-form-input-radio-group-option"><span><input type="radio" id="f-pronouns-3" name="f-pronouns"></span><label for="f-pronouns-3" class="ashby-application-form-input-radio-group-option-label">Prefer not to say</label></div>
+    <div class="ashby-application-form-input-radio-group-option"><span><input type="radio" id="f-pronouns-0" name="3d7cd789-3d2d-4bc8-a632-65e511d0c41c_f-pronouns"></span><label for="f-pronouns-0" class="ashby-application-form-input-radio-group-option-label">He/Him</label></div>
+    <div class="ashby-application-form-input-radio-group-option"><span><input type="radio" id="f-pronouns-1" name="3d7cd789-3d2d-4bc8-a632-65e511d0c41c_f-pronouns"></span><label for="f-pronouns-1" class="ashby-application-form-input-radio-group-option-label">She/Her</label></div>
+    <div class="ashby-application-form-input-radio-group-option"><span><input type="radio" id="f-pronouns-2" name="3d7cd789-3d2d-4bc8-a632-65e511d0c41c_f-pronouns"></span><label for="f-pronouns-2" class="ashby-application-form-input-radio-group-option-label">They/Them</label></div>
+    <div class="ashby-application-form-input-radio-group-option"><span><input type="radio" id="f-pronouns-3" name="3d7cd789-3d2d-4bc8-a632-65e511d0c41c_f-pronouns"></span><label for="f-pronouns-3" class="ashby-application-form-input-radio-group-option-label">Prefer not to say</label></div>
   </fieldset>
   <fieldset class="_container_1258i_28 _fieldEntry_1e3gg_28 ashby-application-form-input-checkbox-group">
     <label class="_heading_f7cvd_52 _label_1e3gg_42 ashby-application-form-question-title" for="f-hear">How did you hear about this opportunity? (select all that apply)</label>
@@ -101,11 +101,26 @@
 </div>
 <script>
 const CITIES = ["Brooklyn, New York, United States", "New York City, New York, United States", "Brookline, Massachusetts, United States"];
+// Ashby saves each answer to its server and checks the submit there (see src/apply/adapters/ashby.ts). Text saves on
+// blur; a yes/no click saves at once, and clicking the pressed option clears the answer.
+const RENDER = Math.random().toString(36).slice(2);
+const api = (op, variables) => fetch("/api/non-user-graphql?op=" + op, {
+  method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ operationName: op, variables: { formRenderIdentifier: RENDER, ...variables } }),
+}).then(r => r.json());
+const save = (path, value) => api("ApiSetFormValue", { path, value });
 document.querySelectorAll(".ashby-application-form-input-yesno").forEach(g => g.querySelectorAll("button").forEach(b => b.addEventListener("click", () => {
-  g.querySelectorAll("button").forEach(x => x.setAttribute("aria-pressed", String(x === b)));
-  g.querySelector("input").checked = b.dataset.option === "yes";
-  g.dataset.answered = b.dataset.option;
+  const on = b.getAttribute("aria-pressed") !== "true", yes = on && b.dataset.option === "yes";
+  g.querySelectorAll("button").forEach(x => x.setAttribute("aria-pressed", String(on && x === b)));
+  const box = g.querySelector("input");
+  box.checked = yes;
+  save(box.name, on ? yes : null);
 })));
+document.querySelectorAll("#form input[name][type=text], #form input[type=email], #form input[type=tel], #form textarea").forEach(el =>
+  el.addEventListener("blur", () => save(el.name, el.value)));
+// A single-select radio question (ValueSelect) names its inputs <form render id>_<path>.
+document.querySelectorAll("#form input[type=radio]").forEach(i => /^[\da-f-]{36}_/.test(i.name) && i.addEventListener("change", () =>
+  save(i.name.replace(/^[\da-f-]{36}_/, ""), document.querySelector(`label[for="${i.id}"]`).textContent)));
 const loc = document.querySelector("[role=combobox]");
 let pop = null, t;
 const closePop = () => { pop?.remove(); pop = null; loc.setAttribute("aria-expanded", "false"); };
@@ -140,19 +155,27 @@ const parseUS = s => {
 dp.addEventListener("input", () => { dp.dataset.selected = parseUS(dp.value); });
 dp.addEventListener("blur", () => { dp.value = dp.dataset.selected || ""; });
 document.querySelectorAll("input[type=file]").forEach(f => f.addEventListener("change", () => {
+  // An upload asks for a handle, goes to storage, then ApiSetFormValueToFile files it on the form.
+  api("ApiCreateFileUploadHandle", {}).then(() => api("ApiSetFormValueToFile", { path: f.id, value: f.files[0]?.name ?? null }));
   const s = f.parentElement.querySelector(".file-name");
   if (s) s.textContent = f.files[0]?.name || "";
 }));
-document.querySelector(".ashby-application-form-submit-button").addEventListener("click", () => {
+document.querySelector(".ashby-application-form-submit-button").addEventListener("click", async () => {
   document.querySelectorAll(".err").forEach(x => x.remove());
   const bad = [];
   document.querySelectorAll(".ashby-application-form-container input[required][type=text], input[required][type=email], input[required][type=tel], textarea[required]").forEach(el => { if (!el.value.trim()) bad.push(el); });
   if (!document.getElementById("_systemfield_resume").files.length) bad.push(document.getElementById("_systemfield_resume"));
   if (!loc.dataset.picked) bad.push(loc);
   if (!dp.dataset.selected) bad.push(dp);
-  document.querySelectorAll(".ashby-application-form-input-yesno").forEach(g => { if (!g.dataset.answered) bad.push(g); });
   if (bad.length) {
     bad.forEach(el => { const m = document.createElement("p"); m.className = "err"; m.setAttribute("role", "alert"); m.textContent = "Missing entry for required field"; el.closest(".ashby-application-form-field-entry").appendChild(m); });
+    return;
+  }
+  const { missing } = await api("ApiSubmitSingleApplicationFormAction", {});
+  if (missing.length) {
+    const m = document.createElement("div"); m.className = "err"; m.setAttribute("role", "alert");
+    m.textContent = "Your form needs corrections " + missing.map(t => "Missing entry for required field: " + t).join(" ");
+    document.getElementById("form").prepend(m);
     return;
   }
   document.getElementById("form").innerHTML = '<div class="ashby-application-form-success-container"><h2>Success</h2><p>Thank you for applying. Your application has been received.</p></div>';

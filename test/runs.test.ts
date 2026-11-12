@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import "./offline.js";
 
 const home = mkdtempSync(join(tmpdir(), "oa-runs-"));
@@ -35,8 +35,9 @@ function fakeSpawn() {
   };
   return { spawn, calls, exit: (code: number) => child.emit("exit", code) };
 }
-const writePack = (id: string) => writeFileSync(join(packDir(id), "pack.json"),
-  JSON.stringify({ jobId: id, resume: {}, answers: { "Why us?": "TODO" }, warnings: [], createdAt: new Date().toISOString() }));
+/** A pack as save_application_pack leaves it: the resume_pdf it was given is copied into the pack dir. */
+const writePack = (id: string, resumePdf = pdf) => writeFileSync(join(packDir(id), "pack.json"),
+  JSON.stringify({ jobId: id, resume: {}, answers: { "Why us?": "TODO" }, resumePdf: join(packDir(id), basename(resumePdf)), warnings: [], createdAt: new Date().toISOString() }));
 
 test("draft: queued -> running -> done, flags the pack, logs the event, one run at a time", () => {
   const id = "greenhouse:acme:1";
@@ -61,7 +62,8 @@ test("draft: queued -> running -> done, flags the pack, logs the event, one run 
   const done = runs.getRun(id)!;
   assert.equal(done.state, "done");
   assert.equal(JSON.parse(readFileSync(join(packDir(id), "pack.json"), "utf8")).needsTailoredCut, true);
-  assert.ok(db.listEvents(id).some(e => e.detail === runs.DRAFTED_EVENT));
+  assert.equal(done.track, "base", "no resume tracks: profile.resumePdf, as before");
+  assert.ok(db.listEvents(id).some(e => e.detail?.startsWith(runs.DRAFTED_EVENT) && /base/.test(e.detail)));
 });
 
 test("draft: exit without a pack fails with a logged reason; a new run may start", () => {
@@ -94,7 +96,7 @@ test("draft: the drafter's answers to relocation and office questions go back to
   const draft = (id: string, answers: Record<string, string>) => {
     const f = fakeSpawn();
     runs.startDraft(id, { spawn: f.spawn });
-    writeFileSync(join(packDir(id), "pack.json"), JSON.stringify({ jobId: id, resume: {}, answers, warnings: [], createdAt: new Date().toISOString() }));
+    writeFileSync(join(packDir(id), "pack.json"), JSON.stringify({ jobId: id, resume: {}, answers, resumePdf: join(packDir(id), basename(pdf)), warnings: [], createdAt: new Date().toISOString() }));
     f.exit(0);
     assert.equal(runs.getRun(id)?.state, "done");
     return { prompt: f.calls[0].args[f.calls[0].args.indexOf("-p") + 1], pack: JSON.parse(readFileSync(join(packDir(id), "pack.json"), "utf8")) };
@@ -276,3 +278,86 @@ test("approve route presses Submit when this server holds the form, and only rec
   assert.deepEqual(submitted, ["greenhouse:acme:3"]);
 });
 
+
+test("draft: the resume track is picked from the job, named in the prompt, the run and the event", () => {
+  const cryptoPdf = join(home, "crypto.pdf");
+  writeFileSync(cryptoPdf, "%PDF-fake");
+  saveProfile({ resumes: { product: { pdf, useFor: ["forward deployed"] }, crypto: { pdf: cryptoPdf, useFor: ["crypto", "defi"] } }, defaultResume: "product" });
+  const DEFI = { ...job("defi"), title: "Protocol Engineer, DeFi" };
+  const FDE = { ...job("fde"), title: "Forward Deployed Engineer" };
+  db.upsertJobs([DEFI, FDE]);
+  const draft = (id: string) => {
+    const f = fakeSpawn();
+    const r = runs.startDraft(id, { spawn: f.spawn });
+    const prompt = f.calls[0].args[f.calls[0].args.indexOf("-p") + 1];
+    writePack(id, r.pdf);
+    f.exit(0);
+    return { r, prompt, done: runs.getRun(id)! };
+  };
+  const d = draft(DEFI.id);
+  assert.equal(d.r.track, "crypto");
+  assert.ok(d.prompt.includes(`resume_pdf: ${cryptoPdf}`), "the picked PDF is the one the drafter saves");
+  assert.match(d.prompt, /Resume track: crypto \(title matches "defi"\)/);
+  assert.equal(d.done.track, "crypto");
+  assert.ok(db.listEvents(DEFI.id).some(e => e.kind === "draft" && /crypto/.test(e.detail ?? "")));
+
+  const p = draft(FDE.id);
+  assert.equal(p.done.track, "product");
+  assert.ok(p.prompt.includes(`resume_pdf: ${pdf}`));
+
+  // the picked track's PDF must exist
+  const MISSING = { ...job("gone"), title: "DeFi Engineer" };
+  db.upsertJobs([MISSING]);
+  saveProfile({ resumes: { product: { pdf, useFor: [] }, crypto: { pdf: join(home, "nope.pdf"), useFor: ["defi"] } } });
+  const f = fakeSpawn();
+  const failed = runs.startDraft(MISSING.id, { spawn: f.spawn });
+  assert.equal(failed.state, "failed");
+  assert.match(failed.error!, /crypto.*not found/);
+  assert.equal(f.calls.length, 0, "nothing was spawned");
+});
+
+test("draft: a pack that does not upload the picked track's PDF settles failed, not done", () => {
+  const cryptoPdf = join(home, "crypto.pdf");
+  writeFileSync(cryptoPdf, "%PDF-fake");
+  saveProfile({ resumes: { product: { pdf, useFor: [] }, crypto: { pdf: cryptoPdf, useFor: ["defi"] } }, defaultResume: "product" });
+  const SWAP = { ...job("swap"), title: "DeFi Engineer" };
+  const NONE = { ...job("none"), title: "DeFi Analyst" };
+  db.upsertJobs([SWAP, NONE]);
+
+  const f = fakeSpawn();
+  assert.equal(runs.startDraft(SWAP.id, { spawn: f.spawn }).pdf, cryptoPdf);
+  writePack(SWAP.id, pdf); // the drafter saved the product PDF instead
+  f.exit(0);
+  const swapped = runs.getRun(SWAP.id)!;
+  assert.equal(swapped.state, "failed");
+  assert.match(swapped.error!, /base\.pdf, not the crypto resume crypto\.pdf/);
+  assert.ok(db.listEvents(SWAP.id).some(e => /^Draft failed: .*crypto/.test(e.detail ?? "")));
+  assert.ok(!db.listEvents(SWAP.id).some(e => e.detail?.startsWith(runs.DRAFTED_EVENT)), "no 'Pack drafted' event");
+
+  const g = fakeSpawn();
+  runs.startDraft(NONE.id, { spawn: g.spawn });
+  writeFileSync(join(packDir(NONE.id), "pack.json"), JSON.stringify({ jobId: NONE.id, resume: {}, answers: {}, warnings: [], createdAt: new Date().toISOString() }));
+  g.exit(0); // saved without resume_pdf
+  assert.equal(runs.getRun(NONE.id)!.state, "failed");
+  assert.match(runs.getRun(NONE.id)!.error!, /uploads no resume/);
+});
+
+test("fill run: a pack on OpenApply's rendered resume fails before the form is inspected", async () => {
+  const id = "greenhouse:acme:rendered";
+  db.upsertJobs([job("rendered")]);
+  saveProfile({ resumePdf: pdf });
+  writeFileSync(join(packDir(id), "pack.json"), JSON.stringify({
+    jobId: id, resume: {}, answers: {}, resumePdf: join(packDir(id), "resume.pdf"), warnings: [], createdAt: new Date().toISOString(),
+  }));
+  db.setApplication(id, { status: "drafted" });
+  let opened = 0;
+  const { settled } = runs.startFill(id, {
+    inspect: async j => { opened++; return { jobId: j, adapter: "greenhouse", url: "https://x", fields: [], missing: [], captchaDetected: false }; },
+    fill: async () => { opened++; throw new Error("fill should not run"); },
+  });
+  const r = await settled;
+  assert.equal(r.state, "failed");
+  assert.match(r.error!, /Fill refused: this pack uses OpenApply's rendered resume/);
+  assert.equal(opened, 0, "inspect (the browser) never ran");
+  assert.equal(db.getApplication(id)?.status, "drafted");
+});

@@ -4,11 +4,13 @@ import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, extname, join, resolve, sep } from "node:path";
 import { getJobFull } from "../details.js";
-import { getApplication, getJob, jobStats, kvGet, kvSet, listEvents, searchJobs } from "../db.js";
+import { getApplication, getJob, jobStats, kvGet, kvSet, listApplications, listEvents, searchJobs } from "../db.js";
 import { packPath, paths, pkgRoot } from "../paths.js";
-import { approve, currentFill, describeEvent, pipeline, saveJob, updateStatus } from "../track.js";
-import { getRun, startDraft, startFill, startSubmit, type RunDeps } from "../runs.js";
+import { approve, currentFill, describeEvent, pipeline, saveJob, updateStatus, voidFill } from "../track.js";
+import { getRun, startDraft, startFill, startSubmit, startWhyUs, type RunDeps } from "../runs.js";
+import { whyUsQuestions } from "../whyus-check.js";
 import { exclusive } from "../lock.js";
+import { autoSyncRunning } from "../autosync.js";
 import { packTodos } from "../tailor.js";
 import { appliedRows, assertNotDuplicate, DuplicateApplicationError, priorFields } from "../prior.js";
 import { companyWebsite } from "../website.js";
@@ -123,6 +125,31 @@ export async function startServer(
     return f as T;
   }
 
+  /**
+   * Whether this process holds the job's filled form, so an Approve here presses Submit (engine.canSubmit). A submit
+   * running here counts as held: its ticket is spent but this process is pressing Submit. An engine (or playwright)
+   * that won't load holds nothing, and job detail and pipeline still answer.
+   */
+  async function holds(): Promise<(jobId: string) => boolean> {
+    let has = opts.runDeps?.hasPage;
+    if (!has) {
+      try { has = (await load("../apply/engine.js")).canSubmit; } catch { /* no engine: nothing held */ }
+    }
+    const page = typeof has === "function" ? has : () => false;
+    return jobId => { const r = getRun(jobId); return (r?.kind === "submit" && (r.state === "queued" || r.state === "running")) || page(jobId); };
+  }
+
+  /** The fill browser's DevTools port answers (fills and held forms live there). One probe per 10 s at most. */
+  let browserProbe: { at: number; result: Promise<{ up: boolean; port: number }> } | undefined;
+  function fillBrowser(): Promise<{ up: boolean; port: number }> {
+    if (browserProbe && Date.now() - browserProbe.at < 10_000) return browserProbe.result;
+    const port = Number(process.env.OPENAPPLY_CDP_PORT) || 9333;
+    const result = fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) })
+      .then(r => { r.body?.cancel().catch(() => {}); return { up: r.ok, port }; }, () => ({ up: false, port }));
+    browserProbe = { at: Date.now(), result };
+    return result;
+  }
+
   const allowedHosts = () => [`127.0.0.1:${actualPort}`, `localhost:${actualPort}`];
 
   function guard(req: IncomingMessage, mutating: boolean): void {
@@ -156,7 +183,27 @@ export async function startServer(
       if (method === "GET" && b === "pipeline" && !c) {
         const p = pipeline();
         const rows = appliedRows();
-        return send(res, 200, { ...p, items: p.items.map(a => ({ ...a, run: getRun(a.jobId), ...(a.job ? priorFields(a.job, rows) : {}) })) });
+        const held = await holds();
+        return send(res, 200, { ...p, items: p.items.map(a => ({ ...a, run: getRun(a.jobId), held: held(a.jobId), ...(a.job ? priorFields(a.job, rows) : {}) })) });
+      }
+      if (method === "GET" && b === "browser" && !c) return send(res, 200, await fillBrowser());
+      // Every question the user still has to answer before a saved or drafted pack can be filled, one entry per
+      // question text across packs. Answers are saved through PUT /api/jobs/:id/pack, so the checks run again.
+      if (method === "GET" && b === "todos" && !c) {
+        const loadPack = await fn<(id: string) => any>("tailor", "loadPack");
+        const groups = new Map<string, { question: string; cover?: true; jobs: Array<{ jobId: string; company: string; title: string; current: string; drafted?: "review" | "rewrite" }> }>();
+        for (const a of listApplications(["saved", "drafted"])) {
+          const pack = loadPack(a.jobId);
+          if (!pack) continue;
+          for (const question of packTodos(pack)) {
+            const cover = question === "Cover letter" && !Object.hasOwn(pack.answers ?? {}, question);
+            if (!groups.has(question)) groups.set(question, { question, ...(cover ? { cover: true as const } : {}), jobs: [] });
+            groups.get(question)!.jobs.push({ jobId: a.jobId, company: a.job?.company ?? "", title: a.job?.title ?? a.jobId,
+              current: String((cover ? pack.coverLetter : pack.answers[question]) ?? ""),
+              ...(pack.drafted?.[question] ? { drafted: pack.drafted[question].noLink ? "rewrite" as const : "review" as const } : {}) });
+          }
+        }
+        return send(res, 200, [...groups.values()].sort((x, y) => y.jobs.length - x.jobs.length || x.question.localeCompare(y.question)));
       }
 
       // ---- jobs ----
@@ -185,7 +232,7 @@ export async function startServer(
           // What the latest fill put on the form and left blank, only while that fill is the one awaiting approval.
           const application = getApplication(c);
           const { code: _code, ...form } = currentFill(c, application) ?? {};
-          return send(res, 200, { job, application, pack, events: events.map(e => ({ ...e, text: describeEvent(e) })), screenshot: shot, run: getRun(c), fill: "filled" in form ? form : undefined, website: await companyWebsite(job), ...priorFields(job) });
+          return send(res, 200, { job, application, pack, whyUs: whyUsQuestions((pack as { answers?: Record<string, string> } | undefined)?.answers, job.company), events: events.map(e => ({ ...e, text: describeEvent(e) })), screenshot: shot, run: getRun(c), held: (await holds())(c), fill: "filled" in form ? form : undefined, website: await companyWebsite(job), ...priorFields(job) });
         }
         if (method === "POST" && d === "save") {
           const body = await readBody(req);
@@ -210,6 +257,13 @@ export async function startServer(
           assertNotDuplicate(c, (await readBody(req)).force === true);
           return send(res, 202, { run: startDraft(c, opts.runDeps) });
         }
+        // Draft the pack's why-us answers (or one, by question) in a background `claude -p`; they land as drafts to review.
+        if (method === "POST" && d === "why-us") {
+          const { question } = await readBody(req);
+          if (question !== undefined && (typeof question !== "string" || question.length > 2000)) throw new HttpError(400, "question must be a string");
+          try { return send(res, 202, { run: startWhyUs(c, question, opts.runDeps) }); }
+          catch (e) { throw new HttpError(/^Busy/.test((e as Error).message) ? 409 : 400, (e as Error).message); }
+        }
         if (method === "POST" && d === "fill") {
           const force = (await readBody(req)).force === true;
           assertNotDuplicate(c, force);
@@ -228,24 +282,41 @@ export async function startServer(
         // The user's own edits to the pack (answers to its own questions, cover letter text) before the form is
         // filled; returns what is still TODO. updatePack refuses unknown questions and filled-or-later statuses.
         if (method === "PUT" && d === "pack") {
-          const { answers, coverLetter } = await readBody(req);
+          const { answers, coverLetter, reviewed } = await readBody(req);
           const okAnswers = answers === undefined || (answers && typeof answers === "object" && !Array.isArray(answers)
             && Object.entries(answers).every(([k, v]) => k.trim() && k.length <= 2000 && typeof v === "string" && v.length <= 20_000));
           if (!okAnswers) throw new HttpError(400, "answers must map question text to answer text");
           if (coverLetter !== undefined && (typeof coverLetter !== "string" || coverLetter.length > 20_000)) throw new HttpError(400, "coverLetter must be a string");
-          if (answers === undefined && coverLetter === undefined) throw new HttpError(400, "Send answers and/or coverLetter");
+          if (reviewed !== undefined && !(Array.isArray(reviewed) && reviewed.every(q => typeof q === "string" && q.length <= 2000))) throw new HttpError(400, "reviewed must be a list of questions");
+          if (answers === undefined && coverLetter === undefined && reviewed === undefined) throw new HttpError(400, "Send answers, coverLetter and/or reviewed");
           const run = getRun(c);
           if (run && (run.state === "queued" || run.state === "running")) throw new HttpError(409, `Busy: a ${run.kind} run is ${run.state} for this job`);
-          const pack = await (await fn("tailor", "updatePack"))(c, { answers, coverLetter });
+          const pack = await (await fn("tailor", "updatePack"))(c, { answers, coverLetter, reviewed });
           return send(res, 200, { pack, todos: packTodos(pack), status: getApplication(c)?.status ?? null });
+        }
+        // Open a filled (or approved) form again because no process holds it: void that fill so it can be filled
+        // anew. Refused past approved, so a submitted application never goes back to drafted and gets sent twice.
+        if (method === "POST" && d === "refill") {
+          const app = await exclusive(c, async () => {
+            const run = getRun(c);
+            if (run && (run.state === "queued" || run.state === "running")) throw new HttpError(409, `Busy: a ${run.kind} run is ${run.state} for this job`);
+            const status = getApplication(c)?.status;
+            if (status !== "filled" && status !== "approved") {
+              throw new HttpError(409, `Cannot re-fill ${c}: status is ${status ? `"${status}"` : "none"}, expected "filled" or "approved".`);
+            }
+            voidFill(c);
+            return getApplication(c);
+          });
+          return send(res, 200, app);
         }
         if (method === "POST" && d === "approve") {
           const body = await readBody(req);
           const app = approve(c, typeof body.code === "string" ? body.code : undefined);
           // A form this dashboard filled is still open here: the approval is the user's yes, so press Submit now.
+          // held:false means no submit started here: only an agent holding the form in its own process can submit it.
           const started = await startSubmit(c, opts.runDeps);
           started?.settled.catch(() => {});
-          return send(res, 200, { ...app, run: started?.run });
+          return send(res, 200, { ...app, run: started?.run, held: started !== undefined });
         }
       }
 
@@ -275,11 +346,12 @@ export async function startServer(
       if (b === "sync" && !c) {
         if (method === "GET") {
           if (lastReport === undefined) { try { const s = kvGet("lastSyncReport"); if (s) lastReport = JSON.parse(s); } catch { /* ignore */ } }
-          return send(res, 200, { running: syncing, lastReport, ...(lastSyncError ? { lastError: lastSyncError } : {}) });
+          return send(res, 200, { running: syncing || autoSyncRunning(), lastReport, ...(lastSyncError ? { lastError: lastSyncError } : {}) });
         }
         if (method === "POST") {
           const sync = await fn<() => Promise<unknown>>("sync", "sync");
-          if (syncing) return send(res, 200, { started: false, running: true });
+          // an auto-sync child counts too: two full syncs double the load and draw Greenhouse 403s
+          if (syncing || autoSyncRunning()) return send(res, 200, { started: false, running: true });
           syncing = true;
           lastSyncError = undefined;
           sync().then(r => { lastReport = r; kvSet("lastSyncReport", JSON.stringify(r)); })
@@ -296,6 +368,7 @@ export async function startServer(
         return send(res, 200, (await fn("outreach", "updateOutreach"))(Number(c), body));
       }
       if (method === "GET" && b === "followups" && !c) return send(res, 200, (await fn("outreach", "dueFollowUps"))());
+      if (method === "GET" && b === "scoreboard" && !c) return send(res, 200, (await fn("scoreboard", "strategyScoreboard"))());
       if (method === "GET" && b === "intel" && c && !d) {
         if (!getJob(c)) throw new HttpError(404, `Unknown job: ${c}`);
         const brief = await (await fn("intel", "companyBrief"))(c);
@@ -334,7 +407,7 @@ export async function startServer(
       if (e instanceof DuplicateApplicationError) return send(res, 409, { error: e.message, priorApplications: e.priors });
       // Errors thrown by track/db on bad input are the caller's fault; anything else is ours.
       const msg = e instanceof Error ? e.message : String(e);
-      const status = /^(Unknown (job|status)|Cannot (approve|fill|edit)|No pack for|Busy:)/.test(msg) ? 400 : 500;
+      const status = /^(Unknown (job|status)|Cannot (approve|fill|edit|keep|draft|follow up)|No pack for|Busy:|A (draft needs|LinkedIn draft))/.test(msg) ? 400 : 500;
       send(res, status, { error: msg });
     });
   });

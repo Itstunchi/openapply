@@ -8,6 +8,7 @@ import * as ashby from "./ashby.js";
 import * as workable from "./workable.js";
 import * as smartrecruiters from "./smartrecruiters.js";
 import * as recruitee from "./recruitee.js";
+import * as workday from "./workday.js";
 import * as remoteok from "./remoteok.js";
 import * as remotive from "./remotive.js";
 import * as arbeitnow from "./arbeitnow.js";
@@ -18,6 +19,7 @@ import * as jobicy from "./jobicy.js";
 export const BOARD_SOURCES: Partial<Record<Ats, (slug: string) => Promise<NormalizedJob[]>>> = {
   greenhouse: greenhouse.fetchBoard, lever: lever.fetchBoard, ashby: ashby.fetchBoard,
   workable: workable.fetchBoard, smartrecruiters: smartrecruiters.fetchBoard, recruitee: recruitee.fetchBoard,
+  workday: workday.fetchBoard,
 };
 
 export const FEED_SOURCES: Partial<Record<Ats, () => Promise<NormalizedJob[]>>> = {

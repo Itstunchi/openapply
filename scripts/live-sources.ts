@@ -4,7 +4,7 @@ import type { NormalizedJob } from "../src/types.js";
 
 const BOARDS: Array<[string, string]> = [
   ["greenhouse", "airbnb"], ["lever", "palantir"], ["ashby", "ramp"],
-  ["workable", "huggingface"], ["smartrecruiters", "ServiceNow"], ["recruitee", "bunq"],
+  ["workable", "huggingface"], ["smartrecruiters", "ServiceNow"], ["recruitee", "bunq"], ["workday", "zoom.wd5/Zoom"],
 ];
 
 function report(label: string, jobs: NormalizedJob[], ms: number) {

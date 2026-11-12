@@ -14,6 +14,7 @@ export function isGreenhouse(url: string): boolean {
 }
 export const isLever = (url: string) => /^jobs(\.eu)?\.lever\.co$/.test(host(url));
 export const isAshby = (url: string) => host(url) === "jobs.ashbyhq.com";
+export const isWorkday = (url: string) => /(^|\.)(myworkdayjobs|myworkdaysite)\.com$/.test(host(url));
 
 /** Which adapter drives a form URL. OPENAPPLY_ADAPTER forces one (tests use it for local fixtures). */
 export function adapterFor(url: string): AdapterName {

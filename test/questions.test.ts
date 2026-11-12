@@ -19,6 +19,11 @@ after(() => closePdfBrowser());
 const fixture = (name: string) => readFileSync(fileURLToPath(new URL(`./fixtures/ats/${name}`, import.meta.url)), "utf8");
 const GH = fixture("greenhouse-questions.json");
 const ASHBY = fixture("ashby-form.json");
+// Lever apply pages trimmed to the <form>, with ids, names and question wording changed: one has the standard fields only, the other adds custom cards and a demographic survey.
+const STANDARD_APPLY = fixture("lever-apply-standard.html");
+const CARDS_APPLY = fixture("lever-apply-cards.html");
+const STANDARD_ID = "1e6d7070-2772-5ec9-a9f1-e6d06760a52a";
+const CARDS_ID = "8a50be0f-16af-5f04-b1a6-80214fa65f59";
 
 const ONSITE = "This position requires working onsite in New York City three days per week and includes in-person interviews. Are you currently able to meet this requirement?";
 const SQL = "In 1-2 sentences, what's the most complex thing you've done with SQL, APIs, or scripting?";
@@ -32,6 +37,8 @@ function stub(handler: (url: string) => Response) {
 const serveForms = () => stub(url => {
   if (url.startsWith("https://boards-api.greenhouse.io/v1/boards/initech/jobs/5522110044?questions=true")) return new Response(GH);
   if (url.startsWith("https://jobs.ashbyhq.com/api/non-user-graphql")) return new Response(ASHBY);
+  if (url === `https://jobs.lever.co/initrode-2/${STANDARD_ID}/apply`) return new Response(STANDARD_APPLY);
+  if (url === `https://jobs.lever.co/vandelay/${CARDS_ID}/apply`) return new Response(CARDS_APPLY);
   return new Response("{}", { status: 404 });
 });
 afterEach(() => { globalThis.fetch = realFetch; });
@@ -40,10 +47,16 @@ const job = (ats: "greenhouse" | "ashby", slug: string, id: string) => ({
   id: `${ats}:${slug}:${id}`, ats, boardSlug: slug, company: slug, title: "Solutions Engineer", location: "NYC", remote: false,
   description: "Help customers integrate.", url: "u", applyUrl: "u",
 });
+const leverJob = (slug: string, id: string, title: string) => ({
+  ...job("greenhouse", slug, id), id: `lever:${slug}:${id}`, ats: "lever" as const, company: slug, title,
+  url: `https://jobs.lever.co/${slug}/${id}`, applyUrl: `https://jobs.lever.co/${slug}/${id}/apply`,
+});
 const INITECH = job("greenhouse", "initech", "5522110044");
 const GLOBEX = job("ashby", "globex-ai", "94f65003-608e-5b60-ace5-e9793c8fe2fd");
-db.upsertJobs([INITECH, GLOBEX]);
-profile.saveProfile({ firstName: "Jane", lastName: "Doe", email: "jane.doe@example.com", phone: "+1 555 010 0000", location: "New York, NY", workAuthorizedUS: true, needsSponsorship: false });
+const STANDARD = leverJob("initrode-2", STANDARD_ID, "GTM Engineer");
+const CARDS = leverJob("vandelay", CARDS_ID, "GTM Engineer");
+db.upsertJobs([INITECH, GLOBEX, STANDARD, CARDS]);
+profile.saveProfile({ firstName: "Jane", lastName: "Doe", email: "jane.doe@example.com", phone: "555-010-0000", location: "New York, NY", workAuthorizedUS: true, needsSponsorship: false });
 const master = await imp.importResume(fileURLToPath(new URL("./fixtures/resume/jane.txt", import.meta.url)));
 
 test("greenhouse: questions come from the API with labels, requiredness, types and options", async () => {
@@ -89,13 +102,76 @@ test("ashby: fieldEntries map to questions, selectable values become options", a
   assert.equal(q.find(f => /authorized to work/.test(f.label))!.options!.join(), "Yes,No");
 });
 
+test("lever: the standard fields of a form without custom cards are read from the apply page", async () => {
+  serveForms();
+  const q = (await formQuestions(STANDARD as any))!;
+  assert.deepEqual(q.map(f => f.label), [
+    "Resume/CV", "Full name", "Pronouns", "Email", "Phone", "Current location", "Current company",
+    "LinkedIn URL", "GitHub URL", "Portfolio URL", "Personal Website URL", "Other URL",
+  ]);
+  assert.deepEqual(calls, [`https://jobs.lever.co/initrode-2/${STANDARD_ID}/apply`]);
+  assert.deepEqual(q.find(f => f.label === "Full name"), { key: "name", label: "Full name", type: "text", required: true });
+  assert.equal(q.find(f => f.label === "Resume/CV")!.type, "file");
+  assert.equal(q.find(f => f.label === "Email")!.type, "email");
+  assert.deepEqual(q.filter(f => f.required).map(f => f.label), ["Resume/CV", "Full name", "Email", "Phone", "Current location"]);
+  const pronouns = q.find(f => f.label === "Pronouns")!;
+  assert.equal(pronouns.type, "checkbox");
+  assert.ok(pronouns.options!.includes("They/them") && pronouns.options!.includes("Use name only"));
+  assert.ok(!q.some(f => /gender|eeo/i.test(f.label + f.key)), "the EEO section is the profile's, not the pack's");
+  assert.ok(!q.some(f => /^(selectedLocation|accountId|h-captcha-response)$/.test(f.key)), "hidden fields are not questions");
+  const n = calls.length;
+  await formQuestions(STANDARD as any);
+  assert.equal(calls.length, n, "second read comes from the cache");
+});
+
+test("lever: custom card questions keep their wording, type, options and requiredness; surveys are skipped", async () => {
+  serveForms();
+  const q = (await formQuestions(CARDS as any))!;
+  const by = (label: string) => q.find(f => f.label === label)!;
+  const COMP = "What is your target compensation (USD/Year)?";
+  assert.deepEqual(by(COMP), { key: "cards[eb287668-92b8-5b59-9199-2800f793ed16][field0]", label: COMP, type: "textarea", required: true });
+  const visa = by("Will you now or in the future require sponsorship for employment visa status (e.g., H-1B visa status)?");
+  assert.deepEqual([visa.type, visa.required, visa.options], ["select", true, ["Yes", "No"]]);
+  assert.equal(by("Are you currently using AI in your work?").required, false);
+  assert.equal(by("Are you located in the Springfield area?").type, "checkbox");
+  assert.equal(by("Are you open to being onsite?").type, "select");
+  assert.equal(by("Workflow building: how much experience do you have building automated workflows or AI agents?").options!.length, 4);
+  assert.equal(q.filter(f => f.key.startsWith("cards[")).length, 19);
+  assert.ok(q.slice(0, 12).some(f => f.label === "Twitter URL"), "standard fields come first, in form order");
+  assert.ok(!q.some(f => /surveysResponses|eeo\[/.test(f.key)), "the demographic survey is the profile's, not the pack's");
+  assert.ok(!q.some(f => f.label === "What is your location?"), "controls with no name are not questions");
+});
+
+test("lever: the Additional information textarea (comments) is an optional question when the page has one", async () => {
+  // Synthetic: none of the saved Lever pages has this block, so the markup follows Lever's documented field name.
+  stub(() => new Response(`<form id="application-form"><div class="section page-centered application-form"><h4>Additional information</h4>
+    <textarea name="comments" id="additional-information" placeholder="Add a cover letter or anything else you want to share."></textarea></div></form>`));
+  const J = leverJob("acme", "11", "Engineer");
+  db.upsertJobs([J]);
+  assert.deepEqual(await formQuestions(J as any), [{ key: "comments", label: "Additional information", type: "textarea", required: false }]);
+});
+
+test("lever: a question block with no readable label is a layout we do not know, so the read gives undefined", async () => {
+  stub(() => new Response(`<form id="application-form"><ul><li class="application-question"><label><div class="application-label">Full name</div><div class="application-field"><input name="name" required></div></label></li>
+    <li class="application-question"><div class="mystery"><input type="text" name="cards[x][field0]"></div></li></ul></form>`));
+  const J = leverJob("acme", "12", "Engineer");
+  db.upsertJobs([J]);
+  assert.equal(await formQuestions(J as any), undefined);
+  stub(() => new Response("<html><body>This job is no longer open</body></html>"));
+  assert.equal(await formQuestions(leverJob("acme", "13", "Gone") as any), undefined);
+});
+
 test("other ATSes and failed reads give undefined, never a throw", async () => {
   serveForms();
-  assert.equal(await formQuestions({ ...INITECH, id: "lever:x:1", ats: "lever", boardSlug: "x" } as any), undefined);
+  assert.equal(await formQuestions({ ...INITECH, id: "workable:x:1", ats: "workable", boardSlug: "x" } as any), undefined);
   stub(() => { throw new Error("offline"); });
   assert.equal(await formQuestions(job("greenhouse", "initech", "0001") as any), undefined);
+  assert.equal(await formQuestions(leverJob("initrode-2", "0001", "Offline") as any), undefined);
   stub(() => new Response("{}", { status: 500 }));
   assert.equal(await formQuestions(job("ashby", "globex-ai", "bad") as any), undefined);
+  assert.equal(await formQuestions(leverJob("initrode-2", "0002", "Broken") as any), undefined);
+  serveForms();
+  assert.equal(await formQuestions(leverJob("initrode-2", "gone", "Closed") as any), undefined, "a closed posting (404) falls back to guessing");
 });
 
 test("brief lists the real questions, marks what the profile fills, and drops the generic hint", async () => {
@@ -209,6 +285,37 @@ test("alignPack does nothing without a pack or when the form cannot be read", as
   const pack = await tailor.savePack(other.id, { resume: master, answers: { "Why us?": "Because." } });
   assert.deepEqual(Object.keys(pack.answers), ["Why us?"]);
   assert.deepEqual(await tailor.alignPack(other.id), []);
+});
+
+test("lever brief: the real questions replace the generic hint, and nothing the form lacks blocks the fill", async () => {
+  serveForms();
+  const b = await tailor.tailoringBrief(STANDARD.id);
+  assert.equal(b.questionsHint.length, 0);
+  assert.deepEqual(b.formQuestions!.map(x => x.question).slice(0, 2), ["Resume/CV", "Full name"]);
+  const q = (label: string) => b.formQuestions!.find(x => x.question === label)!;
+  assert.equal(q("Full name").willFill, "Jane Doe");
+  assert.equal(q("Email").willFill, "jane.doe@example.com");
+  assert.equal(q("Current location").needsAnswer, false);
+  assert.deepEqual(b.formQuestions!.filter(x => x.required && x.needsAnswer), [], "every required field comes from the profile");
+});
+
+test("lever pack: a generic 'Why <company>?' answer is flagged Not on the form and no TODO is seeded", async () => {
+  serveForms();
+  const pack = await tailor.savePack(STANDARD.id, { resume: master, answers: { "Why Initrode?": "Because of the scheduling work." } });
+  assert.ok(pack.warnings.includes("Not on the form: Why Initrode? (this answer will not be used)"));
+  assert.ok(!Object.values(pack.answers).some(a => /^TODO/.test(a)), "the form asks nothing the profile cannot answer");
+  assert.deepEqual(tailor.packTodos(tailor.loadPack(STANDARD.id)), []);
+  assert.deepEqual(await tailor.alignPack(STANDARD.id), []);
+});
+
+test("lever brief: a form with custom cards lists them, and the required ones the profile cannot answer", async () => {
+  serveForms();
+  const b = await tailor.tailoringBrief(CARDS.id);
+  const q = (label: string) => b.formQuestions!.find(x => x.question === label)!;
+  assert.equal(q("Are you legally eligible to work in the U.S.?").willFill, "Yes");
+  assert.equal(q("What is your target compensation (USD/Year)?").needsAnswer, true);
+  assert.ok(b.formQuestions!.filter(x => x.required && x.needsAnswer).some(x => /Workflow building/.test(x.question)));
+  assert.equal(q("Are you currently using AI in your work?").required, false);
 });
 
 test("country comes from a US state in the location when the phone has no +1", () => {

@@ -2,7 +2,7 @@
 
 A free, local, open-source job-search toolkit for your AI agent. Add it to Claude Code, Codex, Cursor or any MCP client and your agent can:
 
-- **Find** open roles across 8,700+ company job boards (Greenhouse, Lever, Ashby, Workable, SmartRecruiters, Recruitee) plus free remote feeds and HN Who's Hiring, about 250k live roles, ranked against your profile.
+- **Find** open roles across 8,700+ company job boards (Greenhouse, Lever, Ashby, Workable, SmartRecruiters, Recruitee, Workday) plus free remote feeds and HN Who's Hiring, about 250k live roles, ranked against your profile.
 - **Tailor** a resume, cover letter and answers per role, written by your agent's own model and checked against your master resume so nothing gets invented.
 - **Apply** by opening the employer's real application form in a visible browser, filling every field it can, attaching the tailored PDFs, and stopping before Submit until you say yes.
 - **Track** applications, recruiter outreach and follow-ups, with a local review dashboard.
@@ -82,6 +82,9 @@ openapply init [resume-file]   set up your profile (imports a resume if given)
 openapply sync [--no-feeds]    refresh the local job index (about 8,700 boards; a few minutes)
 openapply search <words...>    search open roles
 openapply matches [n]          roles ranked against your profile
+openapply outcomes --json <file>  record employer replies read from mail (rejections, interviews); a replay is a no-op
+openapply scoreboard [--json]  this week's sends and conversations against your targets, 48-hour person flags, follow-ups, the decision gate
+openapply scoreboard --init-config [file]  write strategy.json (targets, lead companies, milestones, gate) once; never overwrites
 openapply ui [port]            review dashboard at http://127.0.0.1:4646
 openapply mcp                  run the MCP server on stdio
 openapply doctor               check the install
@@ -97,20 +100,22 @@ Run it as `node dist/cli.js ...` or `npm link` once to get `openapply` on your P
 | Setup | `get_started`, `import_resume`, `get_resume`, `save_resume`, `get_profile`, `update_profile` |
 | Jobs | `sync_jobs`, `search_jobs`, `get_job`, `list_matches`, `index_stats`, `discover_company` |
 | Research | `company_brief`, `hiring_signals` |
-| Tailoring | `get_tailoring_brief`, `save_application_pack`, `get_application_pack` |
+| Tailoring | `get_tailoring_brief`, `save_application_pack`, `get_application_pack`, `draft_why_us` |
 | Applying | `inspect_application`, `fill_application`, `submit_application`, `close_browser` |
-| Tracking | `save_job`, `update_application`, `list_applications`, `pipeline_summary`, `log_event`, `open_dashboard` |
+| Tracking | `save_job`, `update_application`, `list_applications`, `pipeline_summary`, `log_event`, `open_dashboard`, `strategy_scoreboard` (read-only) |
 | Outreach | `get_outreach_brief`, `log_outreach`, `update_outreach`, `list_outreach`, `due_follow_ups` |
 
 Plus a `find_and_apply` prompt. The server also ships instructions that tell the agent the flow and the approval rule.
 
 ## How it works
 
-- **Index**: `src/sources/*` fetch each ATS's public JSON API and free feeds; `src/sync.ts` runs them through a 16-way pool into SQLite with FTS5 (`src/db.ts`). Roles that disappear from a board are marked closed. `discover_company` finds and adds any company's board by name.
+- **Index**: `src/sources/*` fetch each ATS's public JSON API and free feeds; `src/sync.ts` runs them through a 16-way pool into SQLite with FTS5 (`src/db.ts`). Roles that disappear from a board are marked closed. `discover_company` finds and adds any company's board by name (a Workday employer by its myworkdayjobs.com career-site URL).
 - **Matching**: `src/match.ts` scores roles against your target titles, keywords, resume terms, location, remote preference, salary floor and recency, with reasons.
 - **Tailoring**: OpenApply makes no LLM calls. `get_tailoring_brief` hands your agent the posting, your master resume, your voice samples and the rules; the agent writes; `save_application_pack` runs the truth and voice guards and renders one-page PDFs with Chromium.
+- **Why-us drafts**: `draft_why_us` (and the dashboard's Draft button beside a why-us TODO) hands the agent the posting, your resume bullets, `profile.proofPoints` and `profile.avoidClaims`, and saves one 60 to 110 word paragraph that ties one company fact to one thing you did. It lands as "Drafted, review": Fill stays locked until you edit it or click Keep it. With no honest link it saves a short stub you must rewrite. Extra guards on these answers: length, names the company, no dashes, no "honestly", no three-item lists, nothing on the avoid list.
 - **Applying**: `src/apply/*` drives a persistent, visible Chromium profile with adapters for Greenhouse, Lever and Ashby plus a generic form filler. Profile basics, files, work authorization, EEO (declined by default) and saved answers are mapped automatically; anything required and unknown comes back as `missing` for your agent to ask you.
 - **Dashboard**: `openapply ui` serves `ui/` and a local JSON API bound to 127.0.0.1 with Host, Origin and header checks.
+- **Scoreboard**: `src/scoreboard.ts` counts only what went out and who answered: warm asks (each person once), submitted applications, first conversations, and rounds passed. Rounds come only from logged markers (`log_event` with JSON `round: 2`), never guessed from dates. Targets, lead companies, milestones and the decision gate live in `strategy.json` in the data folder; reads never write it.
 
 State: `~/.openapply/` holds `openapply.db`, `profile.json`, `resume.json`, `packs/<job>/`, `screenshots/`, `browser-profile/`, and `boards.json` for boards you add. Override with `OPENAPPLY_HOME`. Set `OPENAPPLY_HEADLESS=1` to hide the browser (not recommended when applying).
 
@@ -132,7 +137,7 @@ Architecture and module contracts: [ARCHITECTURE.md](ARCHITECTURE.md).
 ## Limits
 
 - Employer forms change. Adapters cover the common Greenhouse, Lever and Ashby layouts; other sites use the generic filler and may need you to finish in the browser.
-- Workday, iCIMS, Taleo and LinkedIn Easy Apply are not supported.
+- Workday roles are searched and read in full, but Workday forms are not filled (each employer needs its own Workday account): apply in your browser and record it. iCIMS, Taleo and LinkedIn Easy Apply are not supported.
 - Real submission success pages are inferred from each ATS's known confirmation states; always check the screenshot.
 - The approval gate keeps an agent from submitting what you have not seen; it is not a defense against other software running as you on your own machine.
 - Use it like a person would: a focused list, your own words, your approval on every send.

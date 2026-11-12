@@ -134,25 +134,43 @@ export async function pageFor(jobId: string, url: string): Promise<Page> {
 }
 
 /**
- * Full-page PNG, or undefined. Dia answers Playwright's full-page capture with zero bytes and no error;
- * the same CDP call from a fresh session works, so that is the fallback. In Dia it still fails past about
- * 8000 CSS px of page height (retina capture over Chromium's 16384 px texture limit).
+ * Full-page PNG, or undefined. Playwright pins the page at devicePixelRatio 1 while a retina window paints at 2, so
+ * the capture is scaled down, and Dia answers a scaled capture whose image has an odd width or height with zero bytes
+ * and no error (measured 2026-11-02: every odd height failed, every even one worked, up to 16000 CSS px). Most forms
+ * are an odd number of px tall and the fill window is 1265 px wide beside a scrollbar, so the capture is clipped to
+ * the even size at or under the page (at most 1 px short). The fallback, the same CDP call from a fresh session at the
+ * window's own scale, needs no scaling but in Dia errors or never answers past about 8000 CSS px, so it gets a time
+ * limit. The capture paints a sticky header where the page is scrolled to, so it starts from the top (else Ashby's
+ * logo bar covers a question mid-page).
  */
-export async function fullPageShot(page: Page): Promise<Buffer | undefined> {
-  const png = await page.screenshot({ fullPage: true }).catch(() => undefined);
+export async function fullPageShot(page: Page, fallbackMs = 20_000): Promise<Buffer | undefined> {
+  await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+  // Playwright's own full-page size, so its clip trimming never makes a side odd again.
+  const size = await page.evaluate(() => {
+    const b = document.body, d = document.documentElement;
+    return b && d ? [Math.max(b.scrollWidth, d.scrollWidth, b.offsetWidth, d.offsetWidth, b.clientWidth, d.clientWidth),
+      Math.max(b.scrollHeight, d.scrollHeight, b.offsetHeight, d.offsetHeight, b.clientHeight, d.clientHeight)] : undefined;
+  }).catch(() => undefined);
+  const even = (n: number) => Math.max(2, n - (n % 2));
+  const clip = size && { x: 0, y: 0, width: even(size[0]), height: even(size[1]) };
+  const png = await page.screenshot(clip ? { fullPage: true, clip } : { fullPage: true }).catch(() => undefined);
   if (png?.length) return png;
   const cdp = await page.context().newCDPSession(page).catch(() => undefined);
   if (!cdp) return undefined;
-  try {
+  let timer: NodeJS.Timeout | undefined;
+  const gaveUp = new Promise<undefined>(r => { timer = setTimeout(r, fallbackMs, undefined); });
+  const capture = (async () => {
     const { cssContentSize: s } = await cdp.send("Page.getLayoutMetrics");
     const { data } = await cdp.send("Page.captureScreenshot", {
       format: "png", captureBeyondViewport: true,
       clip: { x: 0, y: 0, width: Math.ceil(s.width), height: Math.ceil(s.height), scale: 1 },
     });
     return data ? Buffer.from(data, "base64") : undefined;
-  } catch {
-    return undefined;
+  })().catch(() => undefined);
+  try {
+    return await Promise.race([capture, gaveUp]);
   } finally {
+    clearTimeout(timer);
     await cdp.detach().catch(() => {});
   }
 }

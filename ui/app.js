@@ -34,6 +34,8 @@ const ICON = {
   warn: '<svg viewBox="0 0 20 20"><path d="M10 3.2l7.5 13H2.5z"/><path d="M10 8.2v3.6M10 14.2v.1"/></svg>',
   ok: '<svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5"/><path d="M6.8 10.2l2.2 2.2 4.4-4.6"/></svg>',
   tick: '<svg viewBox="0 0 12 12"><path d="M2.5 6.2l2.3 2.3 4.7-5"/></svg>',
+  pen: '<svg viewBox="0 0 20 20"><path d="M12.8 3.7l3.5 3.5L7.5 16H4v-3.5z"/><path d="M11 5.5l3.5 3.5"/></svg>',
+  target: '<svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"/><circle cx="10" cy="10" r="3.6"/><circle cx="10" cy="10" r=".6"/></svg>',
 };
 const icon = (k) => raw(ICON[k]);
 
@@ -64,6 +66,8 @@ const S = {
   outFilter: "all",
   blocked: new Map(), // jobId -> { kind, priors }: a draft or fill the server refused as a repeat application
   historyOpen: false,
+  browser: null, // { up, port }: whether the fill browser (where filled forms are held) answers
+  todos: [], // /api/todos: answers only the user can write, one entry per question across saved and drafted packs
 };
 let demo = null;
 
@@ -105,8 +109,10 @@ async function jobDetail(id, fresh = false) {
 }
 
 async function refreshGlobals() {
-  const [stats, fu, prof, out] = await Promise.allSettled([get("/api/stats"), get("/api/followups"), get("/api/profile"), get("/api/outreach")]);
+  const [stats, fu, prof, out, br, td] = await Promise.allSettled([get("/api/stats"), get("/api/followups"), get("/api/profile"), get("/api/outreach"), get("/api/browser"), get("/api/todos")]);
   if (stats.status === "fulfilled" && stats.value) S.stats = stats.value;
+  S.browser = br.status === "fulfilled" ? br.value : null;
+  if (td.status === "fulfilled" && Array.isArray(td.value)) S.todos = td.value;
   S.followups = fu.status === "fulfilled" && Array.isArray(fu.value) ? fu.value : [];
   S.drafts = out.status === "fulfilled" && Array.isArray(out.value) ? out.value.filter((o) => o.status === "draft") : [];
   if (prof.status === "fulfilled" && prof.value) S.profileData = prof.value;
@@ -128,6 +134,7 @@ function ago(t) {
   return `${Math.floor(mo / 12)}y ago`;
 }
 const short = (t) => (t ? ago(t).replace(" ago", "") : "");
+const daysSince = (t) => (t ? (Date.now() - Date.parse(t)) / 864e5 : Infinity);
 const fmtN = (n) => (typeof n === "number" ? n.toLocaleString("en-US") : n ?? "0");
 const plural = (n, one, many = one + "s") => `${fmtN(n)} ${n === 1 ? one : many}`;
 function money(n, cur = "USD") {
@@ -151,6 +158,15 @@ const STATUSES = ["saved", "drafted", "filled", "approved", "submitted", "needs_
 const STATUS_LABEL = { saved: "Saved", drafted: "Drafted", filled: "Needs your yes", approved: "Approved", submitted: "Submitted", needs_human: "Needs you in browser", interview: "Interview", offer: "Offer", rejected: "Rejected", withdrawn: "Withdrawn", ghosted: "No response" };
 const STAGE_LABEL = { ...STATUS_LABEL, filled: "Filled", needs_human: "Needs you", ghosted: "Ghosted" };
 const OUT_STATUSES = ["sent", "replied", "meeting", "no_reply", "closed"];
+/**
+ * Each /api/followups row has a kind: "follow_up" (sent, no reply for a week), "send_or_close" (a draft left unsent;
+ * it also shows under Ready to send) or "propose_close" (its application was rejected or withdrawn).
+ * A server from before kinds sends follow-ups only.
+ */
+const dueKind = (f) => f.kind || "follow_up";
+const dueOf = (kind) => S.followups.filter((f) => dueKind(f) === kind);
+/** Drafts still worth sending: not the ones whose role closed. */
+const liveDrafts = () => { const dead = new Set(dueOf("propose_close").map((f) => f.id)); return S.drafts.filter((o) => !dead.has(o.id)); };
 const OUT_LABEL = { draft: "Ready to send", sent: "Sent", replied: "Replied", meeting: "Meeting", no_reply: "No reply", closed: "Closed" };
 const status = (s, labels = STATUS_LABEL) => html`<span class="status" data-s="${s}"><span class="dot"></span>${labels[s] || human(s)}</span>`;
 
@@ -222,8 +238,10 @@ function describeEvent(e) {
 
 const NAV = [
   ["today", "Today", "t", "today"],
+  ["scoreboard", "Scoreboard", "b", "target", "", "Score"],
   ["review", "Review", "r", "check"],
   ["matches", "Matches", "m", "spark"],
+  ["answers", "Answers", "w", "pen", "hide-m"],
   ["outreach", "Outreach", "o", "send"],
   ["pipeline", "Pipeline", "p", "columns"],
   ["search", "Search", "s", "search", "hide-m"],
@@ -232,19 +250,23 @@ const NAV = [
 
 function renderChrome() {
   const filled = S.stats?.pipeline?.filled || 0;
-  const due = S.followups.length + S.drafts.length;
+  // an old draft is both a draft and a send_or_close row: count each message once
+  const due = new Set([...S.drafts, ...S.followups].map((o) => o.id)).size;
   const count = (name) => {
     if (name === "review" && filled > 0) return html`<span class="count hot" aria-label="${filled} waiting">${filled}</span>`;
-    if (name === "outreach" && due > 0) return html`<span class="count" aria-label="${due} messages to send">${due}</span>`;
+    if (name === "outreach" && due > 0) return html`<span class="count" aria-label="${due} outreach to handle">${due}</span>`;
+    if (name === "answers" && todoCount() > 0) return html`<span class="count" aria-label="${todoCount()} answers to write">${todoCount()}</span>`;
     return "";
   };
-  $("#nav").innerHTML = String(html`${NAV.map(([name, label, key, ic, cls]) => html`
+  $("#nav").innerHTML = String(html`${NAV.map(([name, label, key, ic, cls, shortLabel]) => html`
     <a href="#/${name}" class="${cls || ""}" ${S.route.name === name ? raw('aria-current="page"') : ""} title="${label} (g then ${key})">
-      ${icon(ic)}<span class="lbl">${label}</span>${count(name)}
+      ${icon(ic)}<span class="lbl">${shortLabel ? html`<span class="lbl-l">${label}</span><span class="lbl-s" aria-hidden="true">${shortLabel}</span>` : label}</span>${count(name)}
     </a>`)}`);
   const lastSync = S.stats?.jobs?.lastSync;
+  const br = S.browser;
   $("#topMeta").innerHTML = String(html`
     ${S.demo && html`<span class="pill-demo" title="Fixture data. Nothing here is real and nothing is sent."><span class="dot"></span>Demo data</span>`}
+    ${br && html`<span class="fb-chip ${br.up ? "up" : ""}" role="status" title="${br.up ? `The fill browser is open (DevTools port ${br.port}). Forms filled from this dashboard stay open in it until you approve.` : `The fill browser is closed (nothing answers on port ${br.port}), so no filled form is held open. Fill form opens it again.`}"><span class="dot" aria-hidden="true"></span><span class="fb-txt">Fill browser ${br.up ? "open" : "closed"}</span><span class="sr">${br.up ? "" : ": no filled form is held open"}</span></span>`}
     <button class="btn ghost sm" data-action="sync" ${S.syncing ? "disabled" : ""} title="Refresh the job index from every board">
       ${S.syncing ? raw('<span class="spin"></span>') : icon("sync")}
       <span class="sync-txt">${S.syncing ? "Syncing boards" : lastSync ? `Synced ${ago(lastSync)}` : "Never synced"}</span>
@@ -263,7 +285,7 @@ function renderChrome() {
 // router
 
 const view = $("#view");
-const VIEWS = { today: viewToday, review: viewReview, matches: viewMatches, outreach: viewOutreach, pipeline: viewPipeline, search: viewSearch, profile: viewProfile };
+const VIEWS = { today: viewToday, scoreboard: viewScoreboard, review: viewReview, answers: viewAnswers, matches: viewMatches, outreach: viewOutreach, pipeline: viewPipeline, search: viewSearch, profile: viewProfile };
 
 function parseHash() {
   const h = location.hash.replace(/^#\/?/, "");
@@ -361,10 +383,12 @@ function resumePaper(r, phrases = []) {
 const TODO_RE = /\btodo \([^()\n]{1,30}\)/i; // any short owner, so answers written with an older owner-named marker still count
 const TODO_LEAD = /^\s*todo \([^()\n]{1,30}\):?\s*/i;
 const unfinished = (v) => TODO_RE.test(v) || !String(v ?? "").trim();
+/** Unfinished, or drafted by OpenApply (why-us) and not reviewed yet: fill stays locked either way, same as the server. */
+const pendingQ = (pack, q) => unfinished(pack?.answers?.[q]) || !!pack?.drafted?.[q];
 /** Statuses where the application is sent or past it: no more edits (mirrors the server). Editing a filled form's pack voids the fill. */
 const EDIT_LOCKED = new Set(["submitted", "needs_human", "interview", "offer", "rejected", "withdrawn", "ghosted"]);
 function packTodoList(pack) {
-  const out = Object.entries(pack?.answers || {}).filter(([, v]) => unfinished(v)).map(([q]) => q);
+  const out = Object.keys(pack?.answers || {}).filter((q) => pendingQ(pack, q));
   if (pack?.coverLetter && TODO_RE.test(pack.coverLetter)) out.push("Cover letter");
   return out;
 }
@@ -375,7 +399,7 @@ function packTabs(pack, jobId, opts = {}) {
   const k = `pt${++tabSeq}`;
   const edit = !!opts.edit;
   const answers = Object.entries(pack.answers || {});
-  const todos = answers.filter(([, v]) => unfinished(v)).length;
+  const todos = answers.filter(([q]) => pendingQ(pack, q)).length;
   const resumeSrc = !S.demo && packFile(jobId, pack.resumePdf);
   const tabs = [
     ["resume", "Resume"],
@@ -392,14 +416,14 @@ function packTabs(pack, jobId, opts = {}) {
     ${panel("resume", html`${resumeSrc ? html`<iframe class="pdf" title="Tailored resume PDF" src="${resumeSrc}"></iframe>` : resumePaper(pack.resume, quotedPhrases(pack.warnings))}
       ${resumeSrc && html`<p class="muted" style="font-size:12px;margin-top:8px"><a href="${resumeSrc}" target="_blank" rel="noopener">Open PDF in a new tab</a></p>`}`)}
     ${panel("cover", edit ? coverEditor(pack, jobId, k, coverTodo) : coverPreview(pack, jobId))}
-    ${!opts.noAnswers && panel("answers", edit ? answersEditor(pack, k) : answersList(pack.answers))}
+    ${!opts.noAnswers && panel("answers", edit ? answersEditor(pack, k, opts.whyUs) : answersList(pack.answers))}
     ${!opts.noChecks && panel("checks", checksBlock(pack))}
   </div>`;
 }
 function tabCount(id, pack) {
   if (id === "answers") {
-    const all = Object.values(pack.answers || {});
-    const todo = all.filter(unfinished).length;
+    const all = Object.keys(pack.answers || {});
+    const todo = all.filter((q) => pendingQ(pack, q)).length;
     return todo ? html`<span class="n warn">${todo}<span class="sr"> to finish</span></span>` : all.length ? html`<span class="n">${all.length}</span>` : "";
   }
   if (id === "checks") {
@@ -419,20 +443,42 @@ function fieldWarns(pack, where) {
   return ws.length ? html`<ul class="field-warns">${ws.map((w) => html`<li>${icon("warn")}<span>${w}</span></li>`)}</ul>` : "";
 }
 function todoSummary(pack, k) {
-  const items = Object.entries(pack.answers || {}).map(([q, v], i) => [q, v, `${k}-a${i}`]).filter(([, v]) => unfinished(v));
+  const items = Object.entries(pack.answers || {}).map(([q, v], i) => [q, v, `${k}-a${i}`]).filter(([q]) => pendingQ(pack, q));
   if (pack.coverLetter && TODO_RE.test(pack.coverLetter)) items.push(["Cover letter", "", `${k}-cl`]);
   if (!items.length) return "";
-  return html`<div class="todo-sum" role="note">${icon("warn")}<div><b>${items.length} to finish</b> before the form can be filled. Only you can write these.
-    <ul>${items.map(([q, , id]) => html`<li><button type="button" class="linkish" data-action="jump-pack" data-target="${id}">${q}</button></li>`)}</ul></div></div>`;
+  const review = items.filter(([q]) => pack.drafted?.[q] && !unfinished(pack.answers?.[q])).length;
+  return html`<div class="todo-sum" role="note">${icon("warn")}<div><b>${items.length} to finish</b> before the form can be filled. ${review ? "Only you can write or approve these." : "Only you can write these."}
+    <ul>${items.map(([q, , id]) => html`<li><button type="button" class="linkish" data-action="jump-pack" data-target="${id}">${q}</button>${pack.drafted?.[q] && html` <span class="muted">(${pack.drafted[q].noLink ? "no honest link, rewrite" : "drafted, review"})</span>`}</li>`)}</ul></div></div>`;
 }
-function answersEditor(pack, k) {
+/** Row state: "todo" (TODO or blank), "review" (a why-us draft to read), "rewrite" (a no-honest-link stub), or "". */
+function qaState(pack, q) {
+  const dr = pack.drafted?.[q];
+  if (dr && !unfinished(pack.answers?.[q])) return dr.noLink ? "rewrite" : "review";
+  return unfinished(pack.answers?.[q]) ? "todo" : "";
+}
+/** The chip and buttons beside a question: To do (+ Draft for why-us), Drafted, review (+ Keep it, Redraft), or No honest link. */
+function qaBadges(pack, q, whyUs = []) {
+  const st = qaState(pack, q);
+  const draft = (label) => html`<button type="button" class="btn sm ghost qa-btn" data-action="whyus" data-q="${q}">${icon("spark")} ${label}</button>`;
+  if (st === "todo") return html`<span class="chip warn">To do</span>${whyUs.includes(q) && draft("Draft")}`;
+  if (st === "review") return html`<span class="chip accent">Drafted, review</span><button type="button" class="btn sm qa-btn" data-action="keep-draft" data-q="${q}">Keep it</button>${draft("Redraft")}`;
+  if (st === "rewrite") return html`<span class="chip warn">No honest link: rewrite</span>${draft("Try again")}`;
+  return "";
+}
+function qaNote(pack, q) {
+  const dr = pack.drafted?.[q];
+  if (!dr || unfinished(pack.answers?.[q])) return "";
+  return html`<p class="qa-note">${dr.noLink ? "OpenApply found nothing true that ties this company to your work. Write your own reason; this stub only holds the place." : html`Drafted by OpenApply from the posting and your resume${dr.link ? html`: <span>${dr.link}</span>` : ""}. Edit it or keep it; the form stays locked until you do.`}</p>`;
+}
+function answersEditor(pack, k, whyUs = []) {
   const entries = Object.entries(pack.answers || {});
   if (!entries.length) return html`<p class="muted">No form answers in this pack yet.</p>`;
   return html`<div class="qa-edit">${entries.map(([q, v], i) => {
-    const todo = unfinished(v), lead = TODO_LEAD.test(v);
-    return html`<div class="qa-row ${todo ? "todo" : ""}" data-field>
-      <div class="qa-head"><label for="${k}-a${i}">${q}</label>${todo && html`<span class="chip warn">To do</span>`}<span class="save-state" aria-live="polite"></span></div>
+    const lead = TODO_LEAD.test(v), st = qaState(pack, q);
+    return html`<div class="qa-row ${st}" data-field>
+      <div class="qa-head"><label for="${k}-a${i}">${q}</label><span class="qa-badges">${qaBadges(pack, q, whyUs)}</span><span class="save-state" aria-live="polite"></span></div>
       <textarea class="input" id="${k}-a${i}" rows="2" data-pack-q="${q}" placeholder="${lead ? v.replace(TODO_LEAD, "") || "Your answer" : ""}">${lead ? "" : v}</textarea>
+      <div data-note>${qaNote(pack, q)}</div>
       <div data-warns>${fieldWarns(pack, `the answer to "${q}"`)}</div>
     </div>`;
   })}</div>
@@ -467,6 +513,45 @@ const blankSummary = (blanks) => noteBox(html`<b>${blankLine(blanks.length)}</b>
 /** Required fields that have an answer the filler could not enter. They do not block approval: finish them by hand. */
 const failedSummary = (failed) => noteBox(html`<b>${plural(failed.length, "field")} could not be filled</b>. Fill ${failed.length === 1 ? "it" : "them"} in yourself in the open browser window before you approve.`, failed);
 
+// Held: whether this dashboard's process still has the filled form open (server: engine.canSubmit). Only then does
+// Approve press Submit here. A form filled before a restart, or by an agent in its own process, is not held: approving
+// it only records the yes, and the agent that holds it (if any) submits.
+const notHeld = (a) => a.held === false && (a.status === "filled" || a.status === "approved");
+const approveLabel = (held) => (held === false ? "Approve (your agent submits)" : "Approve, let it submit");
+function heldNote(jobId, status = "filled") {
+  return html`<div class="held-note" role="note">${icon("warn")}<div>
+    <b>Form not open in this dashboard.</b> ${status === "approved"
+      ? "It is approved, but nothing was submitted from here: the filled form is no longer open in the fill browser."
+      : "Approving here won't submit it: the filled form is no longer open in the fill browser (it was closed or restarted since the fill)."}
+    Re-fill to open it again, then approve. An agent that filled it in its own window can still submit it there.
+    <div class="held-acts"><button type="button" class="btn sm primary" data-action="refill" data-id="${jobId}">Re-fill form</button></div></div></div>`;
+}
+/**
+ * The submit the employer refused (Lever: "There was an error verifying your application", resume dropped), or a Lever
+ * CAPTCHA after submit: nothing went in, and it passes from the user's own browser. Latest such event, while the
+ * application still needs the user.
+ */
+function elsewhereEvent(app, events) {
+  if (app?.status !== "needs_human") return null;
+  const evs = [...(events || [])].sort((a, b) => String(b.at).localeCompare(String(a.at)) || (b.id || 0) - (a.id || 0));
+  const last = evs.find((e) => e.kind === "verification_failed" || e.kind === "needs_human" || e.kind === "submitted");
+  if (!last || last.kind === "submitted") return null;
+  try { const o = typeof last.detail === "object" ? last.detail : JSON.parse(last.detail); return o?.applyUrl ? { ...o, kind: last.kind } : null; } catch { return null; }
+}
+function elsewhereNote(app, events) {
+  const o = elsewhereEvent(app, events);
+  if (!o) return "";
+  return html`<div class="held-note" role="note" data-elsewhere>${icon("warn")}<div>
+    <b>${o.kind === "verification_failed" ? "Not submitted: the form refused it." : "Stopped at a CAPTCHA."}</b>
+    ${o.kind === "verification_failed" ? "The employer could not verify the application from the OpenApply window and dropped the resume." : "Clearing it in the OpenApply window usually fails on Lever."}
+    Finish it in your normal browser, then mark it submitted once the page reads "Application submitted!".
+    <div class="held-acts"><a class="btn sm primary" href="${o.applyUrl}" target="_blank" rel="noopener">Open in my browser ${icon("ext")}</a>
+      ${o.resume && html`<span>Attach <code>${o.resume}</code></span><button type="button" class="btn sm ghost" data-action="copy" data-text="${o.resume}" data-msg="Resume path copied.">Copy path</button>`}</div></div></div>`;
+}
+/** Answers still to write, counted per pack field (one question asked by two packs counts twice). */
+const todoCount = () => S.todos.reduce((n, g) => n + g.jobs.length, 0);
+const todoJobs = () => new Set(S.todos.flatMap((g) => g.jobs.map((x) => x.jobId)));
+
 // ---------------------------------------------------------------------------
 // Today
 
@@ -479,17 +564,24 @@ async function viewToday() {
   const filled = items.filter((a) => a.status === "filled");
   const approved = items.filter((a) => a.status === "approved");
   const needsHuman = items.filter((a) => a.status === "needs_human");
+  const loose = filled.filter(notHeld);
+  const looseApproved = approved.filter(notHeld);
+  const drafted = items.filter((a) => !isPast(a) && a.status === "drafted");
+  const blocked = todoJobs();
+  const needAnswers = drafted.filter((a) => blocked.has(a.jobId)).length;
+  const staleDays = Math.floor(daysSince(S.stats?.jobs?.lastSync));
   const details = await Promise.all(filled.slice(0, 6).map((a) => jobDetail(a.jobId).catch(() => null)));
   const counts = activeCounts(items);
   const js = S.stats?.jobs || {};
   const missing = S.stats?.profile?.missing || [];
-  const due = S.followups;
+  const due = dueOf("follow_up");
   const hour = new Date().getHours();
   const greet = hour < 5 ? "Working late" : hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
   const dateStr = new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" });
 
   const lede = [];
   if (filled.length) lede.push(html`<em>${plural(filled.length, "application")}</em> ${filled.length === 1 ? "is" : "are"} filled and waiting for your yes.`);
+  if (todoCount()) lede.push(html`<em>${plural(todoCount(), "answer")}</em> only you can write ${todoCount() === 1 ? "is" : "are"} holding up ${plural(blocked.size, "pack")}.`);
   if (due.length) lede.push(html`<em>${plural(due.length, "follow-up")}</em> ${due.length === 1 ? "is" : "are"} due.`);
   if (!lede.length) lede.push(html`Nothing needs you right now. Your agent can keep looking.`);
 
@@ -503,22 +595,28 @@ async function viewToday() {
         <div class="co">${j.company || a.jobId}</div>
         <div class="ti">${j.title || "Untitled role"}</div>
         <div class="meta"><span>Filled ${ago(a.updatedAt)}</span>
+          ${notHeld(a) && html`<span class="chip warn" title="The filled form is no longer open in the fill browser, so Approve here would not submit it.">Form not open here</span>`}
           ${facts.length > 0 ? html`<span class="chip warn">${plural(facts.length, "fact")} to check</span>` : html`<span class="chip accent">Facts check out</span>`}
           ${voice.length > 0 && html`<span class="chip">${voice.length} phrasing note${voice.length > 1 ? "s" : ""}</span>`}
         </div>
       </div>
-      <div class="acts"><a class="btn primary" href="#/review?job=${enc(a.jobId)}">Review</a></div>
+      <div class="acts">${notHeld(a) ? html`<button type="button" class="btn primary" data-action="refill" data-id="${a.jobId}">Re-fill</button><a class="btn" href="#/review?job=${enc(a.jobId)}">Review</a>`
+        : html`<a class="btn primary" href="#/review?job=${enc(a.jobId)}">Review</a>`}</div>
     </div>`;
   })}</div>` : html`<div class="empty"><h3>No applications waiting</h3><p>When your agent fills a form it stops here and waits. Nothing is submitted until you approve it.</p>${askAgent("Find me remote product roles and get the top 3 ready")}</div>`;
 
   const lastSync = js.lastSync;
-  const drafts = S.drafts;
+  const drafts = liveDrafts();
   const checklist = [
     ...(drafts.length ? [{ done: false, t: `Send ${plural(drafts.length, "drafted message")}`, d: drafts.slice(0, 2).map((o) => `${o.person} at ${o.company}`).join(", ") + (drafts.length > 2 ? ` and ${drafts.length - 2} more` : ""), href: "#/outreach", go: "Open" }] : []),
-    { done: filled.length === 0, t: filled.length ? `Review ${plural(filled.length, "filled application")}` : "Nothing waiting for your yes", d: filled.length ? "Approve or reject each one. Your agent waits." : "Your agent will queue the next ones here.", href: "#/review", go: filled.length ? "Review" : "" },
+    { done: filled.length === 0, t: filled.length ? `Review ${plural(filled.length, "filled application")}` : "Nothing waiting for your yes", d: !filled.length ? "Your agent will queue the next ones here."
+      : loose.length ? `${loose.length === filled.length ? (filled.length === 1 ? "Its form is" : "Their forms are") : `${loose.length} of ${filled.length} forms are`} no longer open here. Re-fill so Approve can submit.`
+      : "Approve or reject each one. Approve presses Submit.", href: "#/review", go: filled.length ? "Review" : "", warn: loose.length > 0 },
+    ...(todoCount() ? [{ done: false, t: `Write ${plural(todoCount(), "answer")}`, d: `Only you can. Fill stays locked on ${plural(blocked.size, "pack")} until they're in.`, href: "#/answers", go: "Write" }] : []),
     { done: due.length === 0, t: due.length ? `Send ${plural(due.length, "follow-up")}` : "Follow-ups are caught up", d: due.length ? due.slice(0, 2).map((f) => `${f.person} at ${f.company}`).join(", ") + (due.length > 2 ? ` and ${due.length - 2} more` : "") : "Nobody has been waiting more than a week.", href: "#/outreach", go: due.length ? "Open" : "" },
-    ...(approved.length ? [{ done: false, t: `Hand ${plural(approved.length, "approved application")} back to your agent`, d: "Approval allows submission. Your agent presses Submit on its next step.", copy: "Submit my approved applications" }] : []),
-    ...(needsHuman.length ? [{ done: false, t: `Finish ${plural(needsHuman.length, "form")} in the browser`, d: "A CAPTCHA or login stopped the run. The window is still open.", href: "#/pipeline", go: "See" }] : []),
+    ...(looseApproved.length ? [{ done: false, t: `${plural(looseApproved.length, "approved application")} not submitted`, d: `Nothing was submitted from here: ${looseApproved.map((a) => a.job?.company || a.jobId).join(", ")} ${looseApproved.length === 1 ? "is" : "are"} not open in the fill browser. Re-fill and approve again, or let the agent holding ${looseApproved.length === 1 ? "it" : "them"} submit.`, href: `#/pipeline?status=approved`, go: "See", warn: true }] : []),
+    ...(approved.length > looseApproved.length ? [{ done: false, t: `Hand ${plural(approved.length - looseApproved.length, "approved application")} back to your agent`, d: "Approval allows submission. Your agent presses Submit on its next step.", copy: "Submit my approved applications" }] : []),
+    ...(needsHuman.length ? [{ done: false, t: `Finish ${plural(needsHuman.length, "form")} in the browser`, d: "A CAPTCHA, login or a refused submit stopped the run. Open each one for what to do.", href: "#/pipeline?status=needs_human", go: "See" }] : []),
     ...(missing.length ? [{ done: false, t: "Fill in your profile", d: `Missing ${missing.map(human).join(", ")}. Forms that ask will stop for you.`, href: "#/profile", go: "Edit" }] : []),
   ];
 
@@ -528,14 +626,23 @@ async function viewToday() {
       <h1 class="title">${greet}${firstName() ? `, ${firstName()}` : ""}.</h1>
       <p class="lede">${lede.map((l, i) => html`${i ? " " : ""}${l}`)}</p>
     </div></div>
+    ${staleDays >= 2 && html`<div class="stale" role="note">${icon("warn")}<div><b>The job index is ${staleDays === Infinity ? "empty" : `${staleDays} days old`}.</b>
+      ${staleDays === Infinity ? "Sync once to load open roles." : `Matches and search miss everything posted since ${new Date(S.stats.jobs.lastSync).toLocaleDateString("en-US", { month: "short", day: "numeric" })}, and some listed roles have closed.`}</div>
+      <button class="btn sm" data-action="sync" ${S.syncing ? "disabled" : ""}>${S.syncing ? raw('<span class="spin"></span> Syncing') : html`${icon("sync")} Sync now`}</button></div>`}
     <div class="grid-today">
       <div>
         <div class="section-head" style="margin-top:0"><h2>Needs your yes</h2><span class="aside">${filled.length ? "Nothing is sent without your approval" : ""}</span></div>
         ${queue}
+        ${S.todos.length > 0 && html`<div class="section">
+          <div class="section-head"><h2>Answers to write</h2><a class="aside" href="#/answers">Write them</a></div>
+          <ul class="todo-list">${S.todos.slice(0, 5).map((g, i) => html`<li><a href="#/answers?q=${i}">
+            <span class="q">${g.question}</span><span class="who">${g.jobs.map((x) => x.company).join(", ")}</span></a></li>`)}
+            ${S.todos.length > 5 && html`<li class="more"><a href="#/answers">${plural(S.todos.length - 5, "more question")}</a></li>`}</ul>
+        </div>`}
         <div class="section">
           <div class="section-head"><h2>Pipeline</h2><a class="aside" href="#/pipeline">Open pipeline</a></div>
           <div class="stat-row">
-            <a class="stat" href="#/pipeline?status=drafted"><div class="k">Drafted</div><div class="v">${fmtN(counts.drafted || 0)}</div><div class="s">packs ready</div></a>
+            <a class="stat" href="${needAnswers ? "#/answers" : "#/pipeline?status=drafted"}"><div class="k">Drafted</div><div class="v">${fmtN(counts.drafted || 0)}</div><div class="s">${needAnswers ? html`${fmtN(drafted.length - needAnswers)} ready, <span class="warn-t">${fmtN(needAnswers)} need answers</span>` : "packs ready"}</div></a>
             <a class="stat ${counts.filled ? "hot" : ""}" href="#/review"><div class="k">Waiting on you</div><div class="v">${fmtN(counts.filled || 0)}</div><div class="s">filled forms</div></a>
             <a class="stat" href="#/pipeline?status=submitted"><div class="k">Submitted</div><div class="v">${fmtN(counts.submitted || 0)}</div><div class="s">${fmtN(counts.approved || 0)} approved, queued</div></a>
             <a class="stat" href="#/pipeline?status=interview"><div class="k">Interviews</div><div class="v">${fmtN((counts.interview || 0) + (counts.offer || 0))}</div><div class="s">${counts.offer ? plural(counts.offer, "offer") : "keep going"}</div></a>
@@ -550,7 +657,7 @@ async function viewToday() {
         <section class="card panel" aria-labelledby="todo-h">
           <h3 id="todo-h">Today</h3>
           <ul class="checklist">${checklist.map((c) => html`<li class="${c.done ? "done-t" : ""}">
-            <span class="box ${c.done ? "is-done" : "is-due"}">${c.done ? icon("tick") : ""}</span>
+            <span class="box ${c.done ? "is-done" : c.warn ? "is-warn" : "is-due"}">${c.done ? icon("tick") : ""}</span>
             <div><div class="t">${c.t}</div><div class="d">${c.d}</div></div>
             ${c.go ? html`<a class="go" href="${c.href}">${c.go}</a>` : c.copy ? html`<button class="btn sm ghost" data-action="copy" data-text="${c.copy}">Copy ask</button>` : html`<span></span>`}
           </li>`)}</ul>
@@ -603,7 +710,7 @@ async function viewReview() {
       <div class="rail" role="listbox" aria-label="Applications waiting">
         ${items.map((a, i) => html`<button class="rail-item ${i === S.reviewSel ? "is-sel" : ""}" role="option" aria-selected="${i === S.reviewSel}" data-row data-id="${a.jobId}" data-status="filled" data-action="pick" data-i="${i}">
           <span class="co">${a.job?.company || ""}</span><span class="ti">${a.job?.title || a.jobId}</span>
-          <span class="meta"><span>Filled ${ago(a.updatedAt)}</span></span></button>`)}
+          <span class="meta"><span>Filled ${ago(a.updatedAt)}</span>${notHeld(a) && html`<span class="warn-t">Not open here</span>`}</span></button>`)}
         <p class="rail-note"><kbd>j</kbd> <kbd>k</kbd> to move, <kbd>a</kbd> to approve, <kbd>x</kbd> for not this one.</p>
       </div>
       <div id="sheetSlot"></div>
@@ -629,6 +736,7 @@ async function renderSheet(id = S.renderId) {
   const blanks = fill?.blanks || [];
   const failed = fill?.failed || [];
   const why = `Blank on the form: ${blanks.join(" · ")}`;
+  const held = d.held;
   slot.innerHTML = String(html`<article class="sheet" data-sheet="${a.jobId}" aria-label="${j.title} at ${j.company}">
     <header class="sheet-head">
       <div style="min-width:0">
@@ -650,6 +758,7 @@ async function renderSheet(id = S.renderId) {
         <div class="shot-cap"><span>The form as your agent left it, before Submit.</span><span>Click to enlarge</span></div>
       </div>
       <div class="detail-col">
+        ${held === false && heldNote(a.jobId)}
         ${blanks.length > 0 && blankSummary(blanks)}
         ${failed.length > 0 && failedSummary(failed)}
         <div class="block"><h4>Truth guard</h4>${pack ? checksBlock(pack) : html`<p class="muted">No pack found for this application.</p>`}</div>
@@ -659,11 +768,12 @@ async function renderSheet(id = S.renderId) {
       </div>
     </div>
     <footer class="decide">
-      <p class="why"><b>Nothing has been sent.</b> ${d.warning ? html`<b class="warn-t">${d.warning}.</b>` : ""} ${blanks.length ? html`<b class="warn-t">${blankLine(blanks.length)}.</b> Approve unlocks once a new fill has none.` : "Approving lets your agent press Submit on this exact form."} ${facts.length ? html`You have <b>${plural(facts.length, "unverified fact")}</b> above.` : ""}</p>
+      <p class="why"><b>Nothing has been sent.</b> ${d.warning ? html`<b class="warn-t">${d.warning}.</b>` : ""} ${blanks.length ? html`<b class="warn-t">${blankLine(blanks.length)}.</b> Approve unlocks once a new fill has none.` : held === false ? html`<b class="warn-t">The form isn't open here,</b> so approving only records your yes. Re-fill to submit from this dashboard.` : "Approving presses Submit on this exact form."} ${facts.length ? html`You have <b>${plural(facts.length, "unverified fact")}</b> above.` : ""}</p>
       <div class="btns">
         <button class="btn lg danger-ghost" data-action="reject" data-id="${a.jobId}">Not this one <kbd>x</kbd></button>
-        ${blanks.length ? html`<button class="btn lg" data-action="approve" data-id="${a.jobId}" aria-disabled="true" aria-describedby="approveWhy" title="${why}">Approve, let it submit <kbd>a</kbd></button><span class="sr" id="approveWhy">${why}</span>`
-          : html`<button class="btn lg primary" data-action="approve" data-id="${a.jobId}">Approve, let it submit <kbd>a</kbd></button>`}
+        ${blanks.length ? html`<button class="btn lg" data-action="approve" data-id="${a.jobId}" aria-disabled="true" aria-describedby="approveWhy" title="${why}">${approveLabel(held)} <kbd>a</kbd></button><span class="sr" id="approveWhy">${why}</span>`
+          : held === false ? html`<button class="btn lg" data-action="approve" data-id="${a.jobId}">${approveLabel(held)} <kbd>a</kbd></button><button class="btn lg primary refill" data-action="refill" data-id="${a.jobId}">Re-fill form</button>`
+          : html`<button class="btn lg primary" data-action="approve" data-id="${a.jobId}">${approveLabel(held)} <kbd>a</kbd></button>`}
       </div>
     </footer>
   </article>`);
@@ -686,11 +796,15 @@ async function approveJob(jobId) {
     });
   }
   const { facts } = splitWarnings(d?.pack?.warnings);
+  const held = d?.held;
   const r = await confirmModal({
     title: "Approve this application?",
-    body: html`<p>OpenApply presses Submit on <b>${j.title || "this role"}</b> at <b>${j.company || "this company"}</b> exactly as filled. Nothing else is sent.</p>
+    body: html`${held === false
+      ? html`<p>The form for <b>${j.title || "this role"}</b> at <b>${j.company || "this company"}</b> is <b>not open in this dashboard</b>, so nothing is submitted from here. Approving records your yes for this exact fill; only an agent that holds the form in its own window can then submit it.</p>
+        <p style="margin-top:10px">To submit from here, cancel and use Re-fill form.</p>`
+      : html`<p>OpenApply presses Submit on <b>${j.title || "this role"}</b> at <b>${j.company || "this company"}</b> exactly as filled. Nothing else is sent.</p>`}
       ${facts.length > 0 && html`<ul>${facts.map((f) => html`<li>${f}</li>`)}</ul><p style="margin-top:10px">These facts are not in your master resume. Approve only if they are true.</p>`}`,
-    ok: "Approve, let it submit",
+    ok: approveLabel(held),
   });
   if (!r.ok) return;
   let res;
@@ -711,10 +825,9 @@ async function approveJob(jobId) {
     await afterMutation();
     return watchSubmit(jobId, j.company || "the company");
   }
-  // Filled by an agent in its own process: that agent presses Submit.
-  toast(`Approved. Your agent can submit ${j.company || "it"} now.`, {
-    action: "Undo",
-    onAction: async () => { await post(jobPath(jobId, "/status"), { status: "filled", note: "Approval undone from dashboard" }); S.cache.delete(jobId); await afterMutation(); },
+  // No submit started: the form is not held in this process. Say so plainly; only an agent holding it can submit.
+  toast(`Approved, but nothing was submitted: the ${j.company || "this"} form isn't open in this dashboard. Re-fill to submit from here, or let the agent holding it submit.`, {
+    action: "Re-fill", ms: 12000, onAction: () => refill(jobId),
   });
   await afterMutation();
 }
@@ -731,6 +844,23 @@ async function watchSubmit(jobId, company) {
     if (r.state === "failed") return toast(`Not submitted: ${r.error || "unknown error"}`, { err: true });
     return toast(`Submitted to ${company}.`);
   }
+}
+
+/**
+ * Open and fill a form again because the filled one is no longer held here. A filled (or approved) application goes
+ * back to drafted first, since only a drafted pack can be filled; the new fill gets a new code and needs a new Approve.
+ */
+async function refill(jobId) {
+  // Read fresh, never the cache: an agent may have submitted since this page drew. The server refuses past approved too.
+  const st = (await jobDetail(jobId, true).catch(() => null))?.application?.status;
+  if (st === "filled" || st === "approved") {
+    try { await post(jobPath(jobId, "/refill")); } catch (e) { toast(e.message, { err: true }); return afterMutation(); }
+    S.cache.delete(jobId);
+  } else if (st !== "drafted") {
+    toast(st ? `Not re-filled: it is ${(STATUS_LABEL[st] || st).toLowerCase()} now.` : "Could not load this job. Try again.", { err: true });
+    return afterMutation();
+  }
+  return startRun(jobId, "fill");
 }
 
 async function rejectJob(jobId) {
@@ -772,6 +902,93 @@ async function afterMutation() {
   await refreshGlobals();
   if (S.drawer) await openJob(S.drawer.id, true);
   await VIEWS[S.route.name]();
+}
+
+// ---------------------------------------------------------------------------
+// Answers to write: every TODO answer across saved and drafted packs, one card per question.
+// Each field saves through PUT /api/jobs/:id/pack, so the fact and voice checks run on it again.
+
+const TODO_FIELDS = "textarea[data-todo-job]";
+/** Questions whose answer belongs to one company (why us, why this role): never offered as one answer for all. */
+const OWN_REASON_Q = /\bwhy\b|\binterest|\bexcit|\bdraws? you|\battracts? you/i;
+const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+async function viewAnswers() {
+  const id = ++S.renderId;
+  if (!S.todos.length) paint(id, skeleton(3));
+  try { await refreshGlobals(); } catch (e) { return paint(id, errorState(e)); }
+  const groups = S.todos;
+  const n = todoCount();
+  const packs = todoJobs().size;
+  paint(id, html`
+    <div class="head"><div>
+      <div class="eyebrow">Answers to write</div>
+      <h1 class="title">${n ? `${plural(n, "answer")} only you can write` : "Every answer is written"}</h1>
+      <p class="lede">${n ? html`They hold up <em>${plural(packs, "pack")}</em>: Fill form stays locked until each pack's answers are in. A question asked by more than one company is listed once.` : "No saved or drafted pack is waiting on you. New ones land here when a draft leaves a question for you."}</p>
+    </div></div>
+    ${n ? html`<div class="answers">${groups.map((g, gi) => html`<section class="acard" id="q-${gi}" data-group>
+      <header><h2>${g.question}</h2>${g.jobs.length > 1 && html`<span class="chip outline">${g.jobs.length} packs</span>`}</header>
+      ${g.jobs.map((x, i) => {
+        const lead = !g.cover && TODO_LEAD.test(x.current);
+        const fid = `t-${gi}-${i}`;
+        return html`<div class="arow" data-field>
+          <div class="arow-h"><label for="${fid}"><a href="#" data-action="open-job" data-id="${x.jobId}">${x.company}</a><span class="muted"> · ${x.title}</span></label>${x.drafted && html`<span class="chip ${x.drafted === "review" ? "accent" : "warn"}" title="Open the job to keep it as drafted">${x.drafted === "review" ? "Drafted, review" : "No honest link: rewrite"}</span>`}<span class="save-state" aria-live="polite"></span></div>
+          <textarea class="input" id="${fid}" rows="${g.cover ? 10 : 2}" data-todo-job="${x.jobId}" data-todo-q="${g.question}" ${g.cover ? raw("data-todo-cover") : ""}
+            placeholder="${lead ? x.current.replace(TODO_LEAD, "") || "Your answer" : "Your answer"}">${lead ? "" : x.current}</textarea>
+          <div data-warns></div>
+          ${i === 0 && g.jobs.length > 1 && !g.cover && !OWN_REASON_Q.test(g.question) && html`<div class="arow-acts"><button type="button" class="btn sm ghost" data-action="todo-all">Use this answer for all ${g.jobs.length}</button><span class="muted">Each company still gets its own copy to edit.</span></div>`}
+        </div>`;
+      })}
+    </section>`)}</div>
+    <p class="edit-hint">Saves when you leave a field or press <kbd>⌘</kbd> <kbd>↵</kbd>. Write it the way you'd say it: recruiters read every one.</p>`
+    : html`<div class="empty"><h3>Nothing to write</h3><p>When a drafted pack leaves a question only you can answer (why this company, relocation, start date), it shows up here.</p></div>`}`);
+  for (const t of $$(TODO_FIELDS)) { t.dataset.orig = t.value; autosize(t); }
+  const want = S.route.params.q;
+  if (want !== undefined) {
+    const el = document.getElementById(`q-${want}`);
+    if (el) { el.scrollIntoView({ block: "start" }); $("textarea", el)?.focus({ preventScroll: true }); }
+  }
+}
+
+/** Save one answer field from the Answers view. Unchanged or still empty fields send nothing. */
+async function saveTodo(t) {
+  if (t.value === t.dataset.orig || t.dataset.pending === t.value || !t.value.trim()) return;
+  const v = t.value, jobId = t.dataset.todoJob, q = t.dataset.todoQ;
+  t.dataset.pending = v;
+  saveState(t, "saving");
+  let r;
+  try { r = await api("PUT", jobPath(jobId, "/pack"), "todoCover" in t.dataset ? { coverLetter: v } : { answers: { [q]: v } }); }
+  catch (e) { delete t.dataset.pending; saveState(t, "error", e.message); toast(`Not saved: ${e.message}`, { err: true }); return; }
+  delete t.dataset.pending;
+  t.dataset.orig = v;
+  S.cache.delete(jobId);
+  const open = r.todos.includes(q);
+  const row = t.closest(".arow");
+  row.classList.toggle("done", !open);
+  saveState(t, open ? "" : "saved");
+  $("[data-warns]", row).innerHTML = String(fieldWarns(r.pack, "todoCover" in t.dataset ? "the cover letter" : `the answer to "${q}"`));
+  if (!r.todos.length) toast(`${$("label a", row)?.textContent || "That pack"} has every answer. Fill form is ready.`);
+  await refreshGlobals(); // nav count and Today's numbers; the list itself stays put while you write
+  const left = todoCount();
+  const title = $("#view .title");
+  if (title) title.textContent = left ? `${plural(left, "answer")} only you can write` : "Every answer is written";
+}
+
+/** Copy the first company's answer to every other pack that asks the same question, and save each. */
+async function useForAll(btn) {
+  const g = btn.closest("[data-group]");
+  const [first, ...rest] = $$(TODO_FIELDS, g);
+  if (!first.value.trim()) { first.focus(); return toast("Write the first answer, then copy it."); }
+  const company = (t) => $("label a", t.closest(".arow"))?.textContent.trim() || "";
+  const named = [first, ...rest].map(company).filter((n, i, all) => n.length >= 2 && all.indexOf(n) === i
+    && new RegExp(`(^|[^\\p{L}\\p{N}])${reEsc(n)}(?![\\p{L}\\p{N}])`, "u").test(first.value));
+  if (named.length) { first.focus(); return toast(`This answer names ${named.join(", ")}. Write each company its own, or take the name out first.`, { err: true }); }
+  await saveTodo(first);
+  const copy = [], kept = [];
+  for (const t of rest) { (t.value.trim() && t.value !== first.value ? kept : copy).push(t); }
+  for (const t of copy) { t.value = first.value; autosize(t); }
+  await Promise.all(copy.map(saveTodo));
+  if (kept.length) toast(`Copied to ${plural(copy.length, "other pack")}. Left ${kept.map(company).join(", ")} as written: ${kept.length === 1 ? "it already has" : "they already have"} text, so edit ${kept.length === 1 ? "it" : "them"} yourself.`);
 }
 
 // ---------------------------------------------------------------------------
@@ -971,8 +1188,8 @@ function historySection(past) {
 }
 function rowRun(a) {
   if (S.blocked.has(a.jobId)) return dupeBlock(a.jobId);
-  if (runBusy(a.run)) return html`<div class="row-run muted"><span class="spin" aria-hidden="true"></span>${{ draft: "Drafting pack", fill: "Filling form", submit: "Submitting" }[a.run.kind]}</div>`;
-  const act = a.status === "saved" ? ["draft", html`${icon("spark")} Draft pack`] : a.status === "drafted" ? ["fill", "Fill form"] : null;
+  if (runBusy(a.run)) return html`<div class="row-run muted"><span class="spin" aria-hidden="true"></span>${{ draft: "Drafting pack", whyus: "Drafting why-us", fill: "Filling form", submit: "Submitting" }[a.run.kind]}</div>`;
+  const act = a.status === "saved" ? ["draft", html`${icon("spark")} Draft pack`] : a.status === "drafted" ? ["fill", "Fill form"] : notHeld(a) ? ["refill", "Re-fill form"] : null;
   if (!act) return "";
   return html`<div class="row-run"><button class="btn sm" data-action="${act[0]}" data-id="${a.jobId}">${act[1]}</button>${a.run?.state === "failed" && html`<span class="warn-t" title="${a.run.error || ""}">Last ${a.run.kind} failed</span>`}</div>`;
 }
@@ -981,8 +1198,8 @@ function pipeRow(a) {
   return html`<div class="prow" data-row data-id="${a.jobId}" data-status="${a.status}" data-open="${a.status === "filled" ? "review" : "drawer"}">
     <div style="min-width:0">
       <div class="role" style="font-weight:600"><a href="#" data-action="open-job" data-id="${a.jobId}" style="text-decoration:none">${j.title || a.jobId}</a></div>
-      <div class="sub muted" style="font-size:13px">${j.company || ""}${j.location ? ` · ${j.location}` : ""}</div>
-      ${a.priorApplications?.length > 0 && html`<div class="row-flags">${priorChip(a.priorApplications)}</div>`}
+      <div class="sub muted" style="font-size:13px">${j.company || ""}${j.location ? ` · ${j.location}` : ""}${a.submittedAt && !["saved", "drafted", "filled", "approved"].includes(a.status) ? html` · <span title="Submitted ${a.submittedAt.slice(0, 10)}">Applied ${ago(a.submittedAt)}</span>` : ""}</div>
+      ${(a.priorApplications?.length > 0 || notHeld(a)) && html`<div class="row-flags">${notHeld(a) && html`<span class="chip warn" title="The filled form is no longer open in the fill browser, so Approve here would not submit it.">Form not open here</span>`}${priorChip(a.priorApplications)}</div>`}
       ${a.notes && html`<div class="note">${a.notes}</div>`}
       ${rowRun(a)}
     </div>
@@ -1009,36 +1226,60 @@ async function viewOutreach() {
     if (e.status === 404) unavailable = true; else return paint(id, errorState(e));
   }
   S.followups = due;
-  const drafts = list.filter((o) => o.status === "draft");
-  S.drafts = drafts;
+  S.drafts = list.filter((o) => o.status === "draft");
   list = list.filter((o) => o.status !== "draft");
   renderChrome();
+  const drafts = liveDrafts();
+  const nag = new Map(dueOf("send_or_close").map((r) => [r.id, r]));
+  const closing = dueOf("propose_close");
+  const nudges = dueOf("follow_up");
   const f = S.outFilter;
   const shown = f === "all" ? list : list.filter((o) => o.status === f);
   const replied = list.filter((o) => o.status === "replied" || o.status === "meeting").length;
   paint(id, html`
     <div class="head"><div><div class="eyebrow">Outreach</div>
-      <h1 class="title">${drafts.length ? `${plural(drafts.length, "message")} ready to send` : due.length ? `${plural(due.length, "follow-up")} due` : "People, not portals"}</h1>
+      <h1 class="title">${drafts.length ? `${plural(drafts.length, "message")} ready to send` : nudges.length ? `${plural(nudges.length, "follow-up")} due` : "People, not portals"}</h1>
       <p class="lede">${list.length ? html`${plural(list.length, "person", "people")} contacted, <em>${replied} replied</em>. A short note to the person hiring, then a weekly nudge, outperforms another cold application.` : "Track the recruiters and hiring managers you reach out to, and when to nudge them."}</p>
     </div></div>
     ${unavailable ? html`<div class="empty"><h3>Outreach tracking is not on this server yet</h3><p>Update OpenApply to log touches and get follow-up reminders.</p></div>` : html`
     ${drafts.length > 0 && html`<div class="section" style="margin-top:0">
       <div class="section-head"><h2>Ready to send</h2><span class="aside">Copy, send it yourself, then mark it sent</span></div>
-      <div class="due-list">${drafts.map((o) => html`<div class="due draft" data-row data-oid="${o.id}">
+      <div class="due-list">${drafts.map((o) => {
+        const n = nag.get(o.id); // set once the draft has waited long enough to nag
+        const app = n?.applicationStatus || o.applicationStatus;
+        return html`<div class="due draft" data-row data-oid="${o.id}">
         <div style="min-width:0">
           <div><span class="who">${o.person}</span> <span class="muted">${o.role ? `${o.role}, ` : ""}${o.jobId ? html`<a href="#" data-action="open-job" data-id="${o.jobId}">${o.company}</a>` : o.company} · ${o.channel}${o.contact ? html` · ${/^https?:/.test(o.contact) ? html`<a href="${o.contact}" target="_blank" rel="noopener">open profile</a>` : o.contact}` : ""}</span></div>
+          ${(n || app) && html`<div class="chips" style="margin-top:6px">
+            ${n && html`<span class="chip ${n.waitingOn ? "" : "warn"}">${plural(n.daysSinceTouch ?? 0, "day")} unsent</span>`}
+            ${n?.waitingOn === "submit" && html`<span class="chip warn">Hold until the application is submitted</span>`}
+            ${app && html`<span class="chip outline">Application: ${STATUS_LABEL[app] || app}</span>`}
+          </div>`}
+          ${n?.suggestion && html`<p class="sugg">${n.suggestion}</p>`}
           ${o.notes && html`<p class="muted" style="margin-top:4px">${o.notes}</p>`}
           <p class="draft-msg">${o.message}</p>
         </div>
         <div class="acts">
           <button class="btn sm" data-action="copy" data-text="${o.message}" data-msg="Copied. Paste it into ${o.channel}.">Copy</button>
-          <button class="btn sm primary" data-action="out-sent" data-id="${o.id}">I sent it</button>
+          <button class="btn sm ${n?.waitingOn ? "" : "primary"}" data-action="out-sent" data-id="${o.id}">I sent it</button>
           <button class="btn sm" data-action="out" data-id="${o.id}" data-status="closed">Skip</button>
+        </div></div>`;
+      })}</div>
+    </div>`}
+    ${closing.length > 0 && html`<div class="section" style="${drafts.length ? "" : "margin-top:0"}">
+      <div class="section-head"><h2>Roles that closed</h2><span class="aside">Close the outreach, or keep it open on purpose</span></div>
+      <div class="due-list">${closing.map((o) => html`<div class="due draft" data-row data-oid="${o.id}">
+        <div style="min-width:0">
+          <div><span class="who">${o.person}</span> <span class="muted">${o.role ? `${o.role}, ` : ""}${o.jobId ? html`<a href="#" data-action="open-job" data-id="${o.jobId}">${o.company}</a>` : o.company} · ${o.channel} · ${o.status === "draft" ? "never sent" : `last touch ${ago(o.lastTouchAt || o.sentAt)}`}</span></div>
+          ${o.suggestion && html`<p class="sugg">${o.suggestion}</p>`}
+        </div>
+        <div class="acts">
+          <button class="btn sm" data-action="out" data-id="${o.id}" data-status="closed" data-msg="Closed.">Close</button>
         </div></div>`)}</div>
     </div>`}
-    <div class="section" style="${drafts.length ? "" : "margin-top:0"}">
+    <div class="section" style="${drafts.length || closing.length ? "" : "margin-top:0"}">
       <div class="section-head"><h2>Follow-ups due</h2><span class="aside">A week or more since the last touch</span></div>
-      ${due.length ? html`<div class="due-list">${due.map((o) => html`<div class="due" data-row data-oid="${o.id}">
+      ${nudges.length ? html`<div class="due-list">${nudges.map((o) => html`<div class="due" data-row data-oid="${o.id}">
         <div class="days"><b>${o.daysSinceTouch ?? "?"}</b><span>days</span></div>
         <div style="min-width:0">
           <div><span class="who">${o.person}</span> <span class="muted">${o.role ? `${o.role}, ` : ""}${o.company} · ${o.channel}${o.followUps ? ` · ${plural(o.followUps, "nudge")} so far` : ""}</span></div>
@@ -1073,12 +1314,163 @@ async function viewOutreach() {
         </div>`)}
       </div>` : html`<div class="empty compact"><p>${list.length ? "No touches with this status." : "No outreach logged yet."}</p>${!list.length ? askAgent("Who is hiring for my top match? Draft a three-sentence note with one piece of proof") : ""}</div>`}
     </div>`}`);
+  // #/outreach?oid=N (from the Scoreboard): select and scroll to that message
+  const want = S.route.params.oid;
+  if (want && id === S.renderId) {
+    const i = rowsEls().findIndex((r) => r.dataset.oid === String(want));
+    if (i >= 0) { S.sel = i; applySel(true); }
+  }
 }
 
 async function updateOutreach(id, body, msg) {
   try { await post(`/api/outreach/${enc(id)}`, body); toast(msg); } catch (e) { return toast(e.message, { err: true }); }
   await refreshGlobals();
   if (S.route.name === "outreach") await viewOutreach();
+}
+
+// ---------------------------------------------------------------------------
+// Scoreboard: sends and conversations against the strategy (strategy.json). Read-only; actions live in Outreach.
+
+let sbZone = "America/New_York"; // the strategy's zone, set from each scoreboard payload
+const DAY_FMT = { weekday: "short", month: "short", day: "numeric" };
+// a time with a zone is shown on its date in the strategy's zone; a plain date stays that date
+const dayLabel = (d) => (!d ? "" : /(?:Z|[+-]\d{2}:?\d{2})$/.test(d)
+  ? new Date(d).toLocaleDateString("en-US", { ...DAY_FMT, timeZone: sbZone })
+  : new Date(`${d.slice(0, 10)}T12:00:00`).toLocaleDateString("en-US", DAY_FMT));
+const isoDays = (t) => String(t ?? "").replace(/\b(\d{4}-\d{2}-\d{2})\b/g, (m) => dayLabel(m));
+const countdown = (n) => (n === 0 ? "today" : n > 0 ? `in ${plural(n, "day")}` : `${plural(-n, "day")} ago`);
+function meter(actual, target, tone = "") {
+  const pct = target > 0 ? Math.min(100, Math.round((actual / target) * 100)) : 0;
+  return html`<span class="sb-meter ${tone}" role="img" aria-label="${actual} of ${target}"><i style="width:${pct}%"></i></span>`;
+}
+
+async function viewScoreboard() {
+  const id = ++S.renderId;
+  paint(id, skeleton(4));
+  let sb;
+  try { sb = await get("/api/scoreboard"); } catch (e) {
+    if (e.status === 404) return paint(id, html`<div class="empty"><h3>This server does not have the scoreboard yet</h3><p>Restart <code>openapply ui</code> to load the scoreboard route (or start it if it is not running). It reads strategy.json and your outreach and applications.</p></div>`);
+    return paint(id, errorState(e));
+  }
+  if (sb.timeZone) sbZone = sb.timeZone;
+  const w = sb.week;
+  const t = w.targets;
+  const under = [w.warmAsks < t.warmAsks && `${t.warmAsks - w.warmAsks} more ${t.warmAsks - w.warmAsks === 1 ? "ask" : "asks"}`,
+    w.applications < t.applications && `${t.applications - w.applications} more ${t.applications - w.applications === 1 ? "application" : "applications"}`].filter(Boolean);
+  const flags = sb.personFlags || [];
+  const open = flags.filter((f) => f.state !== "sent_late");
+  const late = flags.filter((f) => f.state === "sent_late");
+  const fu = sb.followUpsDue || [];
+  const g = sb.gate;
+  const gateName = `${dayLabel(g.date)} gate`;
+  const past = sb.weeks.filter((x) => !x.current).reverse();
+
+  const stat = (k, a, target, s) => html`<div class="stat sb-stat ${target && a >= target ? "hot" : ""}">
+    <div class="k">${k}</div><div class="v">${fmtN(a)}${target ? html`<span class="of"> / ${target}</span>` : ""}</div>
+    ${target ? meter(a, target) : ""}<div class="s">${s}</div></div>`;
+
+  // past the 48 hours, count in days: "12 days" reads at a glance, "301 hours" does not
+  const elapsed = (h) => (h > 48 ? plural(Math.floor(h / 24), "day") : plural(h, "hour"));
+  const outreachLink = (oid) => (oid ? `#/outreach?oid=${encodeURIComponent(oid)}` : "#/outreach");
+  const flagCard = (f) => html`<div class="due sb-flag" data-state="${f.state}">
+    <div class="days"><b>${f.state === "due" ? f.hoursLeft : f.hoursElapsed > 48 ? Math.floor(f.hoursElapsed / 24) : f.hoursElapsed}</b><span>${f.state === "due" ? "hours left" : f.hoursElapsed > 48 ? "days" : "hours"}</span></div>
+    <div style="min-width:0">
+      <div><span class="who">${f.company}</span> <span class="muted">${f.title} · applied ${dayLabel(f.submittedAt)}</span></div>
+      <div class="chips" style="margin-top:6px">
+        ${f.state === "due" ? html`<span class="chip warn">48-hour window open</span>` : f.state === "overdue" ? html`<span class="chip warn">No person after ${elapsed(f.hoursElapsed)}</span>` : html`<span class="chip outline">Note went out after the window</span>`}
+        ${f.draft && html`<span class="chip accent">Draft to ${f.draft.person} ready</span>`}
+      </div>
+      <p class="sugg">${f.state === "sent_late" ? `${f.sentLate.person} was contacted ${dayLabel(f.sentLate.sentAt)}, after the 48 hours. Counted, nothing to do.`
+        : f.draft ? `Send the ${f.draft.channel} note to ${f.draft.person}${f.state === "due" ? ` within ${plural(f.hoursLeft, "hour")}` : " today"}.`
+        : `Name a person at ${f.company} (recruiter, hiring manager or founder) and send a short note.`}</p>
+    </div>
+    <div class="acts">${f.state !== "sent_late" && html`<a class="btn sm ${f.draft ? "primary" : ""}" href="${outreachLink(f.draft?.id)}">${f.draft ? "Send in Outreach" : "Outreach"}</a>`}
+      <button class="btn sm" data-action="open-job" data-id="${f.jobId}">Role</button></div>
+  </div>`;
+
+  const fuCard = (f) => html`<div class="due">
+    <div class="days"><b>${f.daysSinceTouch}</b><span>days</span></div>
+    <div style="min-width:0">
+      <div><span class="who">${f.person}</span> <span class="muted">${f.role ? `${f.role}, ` : ""}${f.company} · ${f.channel} · due ${dayLabel(f.dueSince)}${f.followUps ? ` · ${plural(f.followUps, "nudge")} so far` : ""}</span></div>
+      ${f.suggestion && html`<p class="sugg">${f.suggestion}</p>`}
+      ${f.notes && html`<details class="sb-notes"><summary>Notes on this message</summary><p>${f.notes}</p></details>`}
+    </div>
+    <div class="acts"><a class="btn sm primary" href="${outreachLink(f.id)}">Follow up in Outreach</a></div>
+  </div>`;
+
+  const yes = (b, label) => html`<span class="sb-yn ${b ? "y" : ""}">${b ? icon("tick") : ""}<span>${label}</span></span>`;
+  const coCard = (c) => html`<article class="card sb-co" ${c.nextConversation ? raw('data-live="1"') : ""}>
+    <header><h3>${c.company}</h3>${c.applicationStatus ? status(c.applicationStatus) : html`<span class="status"><span class="dot"></span>No application</span>`}</header>
+    <p class="seat">${c.seat}</p>
+    <div class="sb-yns">${c.inProcess ? yes(true, STAGE_LABEL[c.applicationStatus] ? `In process: ${STAGE_LABEL[c.applicationStatus]}` : "In process")
+      : html`${yes(c.applied, c.applied ? `Applied${c.appliedAt ? ` ${dayLabel(c.appliedAt)}` : ""}` : "Not applied")}${yes(c.asked, c.asked ? "Asked" : "Not asked")}`}</div>
+    <dl class="sb-facts">
+      ${c.applicationTitle && html`<div><dt>On file</dt><dd>${c.applicationTitle}</dd></div>`}
+      <div><dt>Person</dt><dd>${c.personNamed ? html`${c.personNamed.person}${c.personNamed.sent ? "" : html` <span class="muted">${c.personNamed.onHold ? "(draft on hold)" : "(draft, unsent)"}</span>`}` : html`<span class="muted">None named</span>`}</dd></div>
+      <div><dt>Last touch</dt><dd>${c.lastTouch ? html`<span title="${c.lastTouch}">${dayLabel(c.lastTouch)}</span>` : html`<span class="muted">None</span>`}</dd></div>
+    </dl>
+    <p class="sb-next"><span class="k">Next</span>${isoDays(c.nextAction)}</p>
+    ${c.firstMove && c.firstMove !== c.nextAction && html`<p class="sb-path"><span class="k">Plan</span>${c.firstMove}</p>`}
+    ${c.path && html`<p class="sb-path"><span class="k">Path</span>${c.path}</p>`}
+  </article>`;
+
+  const progress = [["First conversations held", g.progress.firstConversations], ["Past a first screen", g.progress.pastFirstScreen], ["Warm asks", g.progress.warmAsks], ["Applications", g.progress.applications]];
+
+  paint(id, html`
+    <div class="head"><div>
+      <div class="eyebrow">Scoreboard · Week ${w.week}, ${dayLabel(w.start)} to ${dayLabel(w.end)}</div>
+      <h1 class="title">${under.length ? `${under.join(" and ")} this week` : "This week is on target"}</h1>
+      <p class="lede">Counts what went out and who answered, never packs or drafts made. <em>${plural(g.liveProcesses, "live process", "live processes")}</em>; ${g.daysLeft > 0 ? `${plural(g.daysLeft, "day")} to the ${gateName}.` : g.daysLeft === 0 ? `the ${gateName} is today.` : `the ${gateName} has passed.`}</p>
+    </div></div>
+    ${(sb.warnings || []).map((x) => html`<div class="stale" role="note">${icon("warn")}<div>${x}</div></div>`)}
+    <section class="section" style="margin-top:0" aria-labelledby="sb-week">
+      <div class="section-head"><h2 id="sb-week">This week</h2><span class="aside">${w.halved ? `Targets halved: ${sb.halving.submittedByWeek1} of the lead companies in by the end of week 1, ${sb.halving.threshold} needed` : `Targets: ${t.warmAsks} warm asks, ${t.applications} applications`}</span></div>
+      <div class="stat-row">
+        ${stat("Warm asks sent", w.warmAsks, t.warmAsks, "each to a different person")}
+        ${stat("Applications sent", w.applications, t.applications, "target: a person within 48 hours")}
+        ${stat("First conversations", w.firstConversations, 0, `${w.firstConversations - w.firstConversationsBooked} held, ${w.firstConversationsBooked} booked`)}
+        ${stat("Rounds passed", w.roundsPassed, 0, w.possibleRounds ? `${plural(w.possibleRounds, "possible next round")}, not logged` : "logged rounds only")}
+      </div>
+      <p class="muted sb-bench">Rounds count only when logged, never guessed from dates. Log a round with log_event (JSON round: 2) when a second round is booked.</p>
+      ${past.length > 0 && html`<ul class="sb-weeks">${past.map((x) => html`<li>
+        <span class="wk">Week ${x.week}<span class="muted"> · ${dayLabel(x.start)}</span></span>
+        <span class="num">${x.warmAsks}/${x.targets.warmAsks} asks</span><span class="num">${x.applications}/${x.targets.applications} applications</span>
+        <span class="num">${plural(x.firstConversations, "conversation")}</span>
+        <span class="chip ${x.slipped ? "warn" : "accent"}">${x.slipped ? "Under target" : "On target"}</span></li>`)}</ul>`}
+    </section>
+    <section class="section" aria-labelledby="sb-do">
+      <div class="section-head"><h2 id="sb-do">Do next</h2><span class="aside">${open.length || fu.length ? `${plural(open.length, "application")} without a person, ${plural(fu.length, "follow-up")} due` : ""}</span></div>
+      ${open.length || fu.length ? html`<div class="due-list">${open.map(flagCard)}${fu.map(fuCard)}</div>`
+        : html`<div class="empty compact"><p>Every application has a person on it and nobody is waiting on a nudge.</p></div>`}
+      ${late.length > 0 && html`<details class="sb-late"><summary>Late but done: ${late.map((f) => f.company).join(", ")}</summary>
+        <ul>${late.map((f) => html`<li>${f.company}: ${f.sentLate.person} contacted ${dayLabel(f.sentLate.sentAt)}, after the 48 hours (applied ${dayLabel(f.submittedAt)}).</li>`)}</ul></details>`}
+    </section>
+    <section class="section" aria-labelledby="sb-five">
+      <div class="section-head"><h2 id="sb-five">${sb.companies.length === 5 ? "The five" : "Lead companies"}</h2><span class="aside">${sb.companies.length ? `${sb.companies.filter((c) => c.applied || c.asked).length} of ${sb.companies.length} applied or asked` : ""}</span></div>
+      ${sb.companies.length ? html`<div class="sb-five">${sb.companies.map(coCard)}</div>` : html`<div class="empty compact"><p>No lead companies yet. List them in strategy.json.</p></div>`}
+      ${(sb.bench || []).length > 0 && html`<p class="muted sb-bench">Also watched for the 48-hour rule: ${sb.bench.join(", ")}</p>`}
+    </section>
+    <section class="section sb-end" aria-labelledby="sb-miles">
+      <div>
+        <div class="section-head"><h2 id="sb-miles">Milestones</h2><span class="aside">${dayLabel(sb.today)}</span></div>
+        ${!sb.milestones.length ? html`<div class="empty compact"><p>No milestones yet. List them in strategy.json.</p></div>` : ""}
+        <ol class="sb-miles">${sb.milestones.map((m) => html`<li data-state="${m.state}" class="${m.gate ? "gate" : ""}">
+          <div class="when"><b>${countdown(m.daysLeft)}</b><span>${dayLabel(m.date)}</span></div>
+          <div style="min-width:0"><div class="t">${m.title}${m.gate ? html` <span class="chip outline">Gate</span>` : ""}</div><div class="d">${m.doneMeans}</div></div>
+        </li>`)}</ol>
+      </div>
+      <section class="card sb-gate" data-v="${g.verdict}" aria-labelledby="sb-gate-h">
+        <div class="k" id="sb-gate-h">${gateName} · ${countdown(g.daysLeft)}</div>
+        <div class="v">${g.verdict === "hold" ? "Hold" : "Widen"}</div>
+        <div class="s">${g.reached ? "" : "If it were today: "}${plural(g.liveProcesses, "live process", "live processes")}; hold needs ${g.threshold}.</div>
+        <div class="sb-dots" aria-hidden="true">${Array.from({ length: Math.max(g.threshold, g.liveProcesses) }, (_, i) => html`<i class="${i < g.liveProcesses ? "on" : ""}"></i>`)}</div>
+        <p class="act">${g.action}</p>
+        ${g.note && html`<p class="note">${g.note}</p>`}
+        ${sb.totals?.possibleRounds > 0 && html`<p class="note">${plural(sb.totals.possibleRounds, "held conversation")} after a first may be a next round: log it with log_event (JSON round: 2) if it was.</p>`}
+        <ul class="sb-prog">${progress.map(([k, p]) => html`<li><span>${k}</span><span class="num">${p.actual} / ${p.target}</span>${meter(p.actual, p.target)}</li>`)}</ul>
+        ${sb.liveProcesses.length > 0 && html`<p class="live">Live: ${sb.liveProcesses.map((p) => `${p.company} (${STAGE_LABEL[p.status] || p.status})`).join(", ")}</p>`}
+      </section>
+    </section>`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,18 +1644,19 @@ async function openJob(jobId, refresh = false) {
     <div class="drawer-body">
       <div class="eyebrow">${j.company}${j.department ? ` · ${j.department}` : ""}</div>
       <h2>${j.title}</h2>
-      <div class="meta"><span>${locLine(j)}</span>${j.employmentType && html`<span>${j.employmentType}</span>`}${app && status(app.status)}${priorChip(d.priorApplications)}</div>
+      <div class="meta"><span>${locLine(j)}</span>${j.employmentType && html`<span>${j.employmentType}</span>`}${app && status(app.status)}${app?.submittedAt && html`<span title="Submitted ${app.submittedAt.slice(0, 10)}">Applied ${ago(app.submittedAt)}</span>`}${priorChip(d.priorApplications)}</div>
       ${d.priorApplications?.length > 0 && html`<ul class="prior-list">${d.priorApplications.map((p) => html`<li class="${p.similarTitle ? "dup" : ""}">${p.similarTitle ? "Same role" : "Other role"}: ${p.title} · <span class="num">${pday(p.appliedAt)}</span> · ${STAGE_LABEL[p.status] || human(p.status)}${p.imported ? " · imported" : ""}</li>`)}</ul>`}
-      <div class="drawer-actions">${drawerActions(j, app, pack, busy)}</div>
+      <div class="drawer-actions">${drawerActions(j, app, pack, busy, d.held)}</div>
       <div data-dupe>${dupeBlock(j.id)}</div>
-      ${runLine(run)}
+      ${!busy && app && notHeld({ ...app, held: d.held }) ? heldNote(j.id, app.status) : runLine(run)}
+      ${elsewhereNote(app, d.events)}
       <div class="facts">
         <div><div class="k">Salary</div><div class="v">${sal || "Not posted"}</div></div>
         <div><div class="k">Posted</div><div class="v">${j.postedAt ? ago(j.postedAt) : `seen ${ago(j.firstSeen)}`}</div></div>
         <div><div class="k">Source</div><div class="v">${host(j.url) || j.ats}</div></div>
       </div>
       ${app?.notes && html`<p class="outreach-quote">${app.notes}</p>`}
-      ${pack && html`<section class="dsec" id="pack"><h3>Application pack <span class="aside">${pack.needsTailoredCut ? "drafted" : "tailored"} ${ago(pack.createdAt)}${pack.updatedAt ? `, edited ${ago(pack.updatedAt)}` : ""}</span>${pack.needsTailoredCut && html`<span class="chip warn" title="Drafted with your base resume. A tailored cut may be worth making.">Base resume: needs tailored cut?</span>`}</h3>${(app?.status === "filled" || app?.status === "approved") && html`<p class="muted">Editing re-opens the filled form: fill again before you approve.</p>`}${packTabs(pack, j.id, { edit: !busy && !EDIT_LOCKED.has(app?.status) })}</section>`}
+      ${pack && html`<section class="dsec" id="pack"><h3>Application pack <span class="aside">${pack.needsTailoredCut ? "drafted" : "tailored"} ${ago(pack.createdAt)}${pack.updatedAt ? `, edited ${ago(pack.updatedAt)}` : ""}</span>${pack.needsTailoredCut && html`<span class="chip warn" title="Drafted with your base resume. A tailored cut may be worth making.">Base resume: needs tailored cut?</span>`}</h3>${(app?.status === "filled" || app?.status === "approved") && html`<p class="muted">Editing re-opens the filled form: fill again before you approve.</p>`}${packTabs(pack, j.id, { edit: !busy && !EDIT_LOCKED.has(app?.status), whyUs: d.whyUs })}</section>`}
       ${intel && intelPanel(intel, j)}
       <section class="dsec"><h3>About the role</h3>
         <div class="desc ${String(j.description || "").length > 900 ? "clamp" : ""}" id="desc">${j.description || "No description captured."}</div>
@@ -1276,8 +1669,8 @@ async function openJob(jobId, refresh = false) {
   if (refresh) $(".drawer-body").scrollTop = scrollTop;
   if (busy) pollRun(jobId, run);
 }
-function drawerActions(j, app, pack, busy) {
-  return html`${app?.status === "filled" && html`<button class="btn primary" data-action="approve" data-id="${j.id}">Approve, let it submit</button><button class="btn danger-ghost" data-action="reject" data-id="${j.id}">Not this one</button>`}
+function drawerActions(j, app, pack, busy, held) {
+  return html`${app?.status === "filled" && html`<button class="btn ${held === false ? "" : "primary"}" data-action="approve" data-id="${j.id}">${approveLabel(held)}</button><button class="btn danger-ghost" data-action="reject" data-id="${j.id}">Not this one</button>`}
     ${!app && html`<button class="btn primary" data-action="save" data-id="${j.id}">${icon("bookmark")} Save to pipeline</button>`}
     ${j.applyUrl && j.applyUrl !== j.url && html`<a class="btn" href="${j.applyUrl}" target="_blank" rel="noopener">Application form ${icon("ext")}</a>`}
     ${!pack && !busy && html`<button class="btn ${app ? "primary" : ""}" data-action="draft" data-id="${j.id}">${icon("spark")} Draft pack</button>`}
@@ -1302,7 +1695,8 @@ function autosize(t) {
 function initPackEditors(root) {
   for (const t of $$(PACK_FIELDS, root)) { t.dataset.orig = t.value; autosize(t); }
 }
-const packDirty = () => $$(PACK_FIELDS).some((t) => t.value !== t.dataset.orig);
+const packDirty = () => $$(PACK_FIELDS).some((t) => t.value !== t.dataset.orig)
+  || $$(TODO_FIELDS).some((t) => t.value !== t.dataset.orig && t.value.trim()); // an answer field left empty saves nothing
 const packUnsaved = () => packDirty() || S.packSaves.size > 0 || S.packFailed.size > 0;
 function saveState(t, state, msg = "") {
   const el = t.closest("[data-field]")?.querySelector(".save-state");
@@ -1388,12 +1782,11 @@ function onPackSaved(jobId, r, fields) {
   const pack = r.pack, k = wrap.dataset.k;
   fields.forEach((t) => saveState(t, t.value === t.dataset.orig ? "saved" : ""));
   for (const t of $$("textarea[data-pack-q]", wrap)) {
-    const row = t.closest(".qa-row"), todo = unfinished(pack.answers?.[t.dataset.packQ]);
-    row.classList.toggle("todo", todo);
-    const chip = $(".chip.warn", row);
-    if (!todo) chip?.remove();
-    else if (!chip) $("label", row).insertAdjacentHTML("afterend", '<span class="chip warn">To do</span>');
-    $("[data-warns]", row).innerHTML = String(fieldWarns(pack, `the answer to "${t.dataset.packQ}"`));
+    const row = t.closest(".qa-row"), q = t.dataset.packQ, st = qaState(pack, q);
+    for (const c of ["todo", "review", "rewrite"]) row.classList.toggle(c, c === st);
+    $(".qa-badges", row).innerHTML = String(qaBadges(pack, q, d.whyUs));
+    $("[data-note]", row).innerHTML = String(qaNote(pack, q));
+    $("[data-warns]", row).innerHTML = String(fieldWarns(pack, `the answer to "${q}"`));
   }
   const cw = $(".cover-edit [data-warns]", wrap);
   if (cw) cw.innerHTML = String(fieldWarns(pack, "the cover letter"));
@@ -1473,11 +1866,11 @@ async function setBlocked(jobId, b) {
     if (b) $$(".dupe").find((el) => el.closest("[data-row]")?.dataset.id === jobId)?.scrollIntoView({ block: "nearest" });
   }
 }
-const RUN_VERB = { draft: "Drafting the pack with Claude", fill: "Filling the form in the browser", submit: "Submitting the form" };
+const RUN_VERB = { draft: "Drafting the pack with Claude", whyus: "Drafting your why-us answer from the posting and your resume", fill: "Filling the form in the browser", submit: "Submitting the form" };
 function runLine(r) {
   if (!r) return "";
-  if (runBusy(r)) return html`<div class="runline" role="status" aria-live="polite"><span class="spin" aria-hidden="true"></span><span>${RUN_VERB[r.kind]}<span class="muted"> · started ${ago(r.startedAt)}${r.kind === "draft" ? ", usually a few minutes" : ""}</span></span></div>`;
-  if (r.state === "failed") return html`<div class="runline bad" role="status">${icon("warn")}<span>${{ draft: "Draft", fill: "Fill", submit: "Submit" }[r.kind]} failed: ${r.error || "unknown error"}</span></div>`;
+  if (runBusy(r)) return html`<div class="runline" role="status" aria-live="polite"><span class="spin" aria-hidden="true"></span><span>${RUN_VERB[r.kind]}<span class="muted"> · started ${ago(r.startedAt)}${r.kind === "draft" || r.kind === "whyus" ? ", usually a few minutes" : ""}</span></span></div>`;
+  if (r.state === "failed") return html`<div class="runline bad" role="status">${icon("warn")}<span>${{ draft: "Draft", whyus: "Why-us draft", fill: "Fill", submit: "Submit" }[r.kind]} failed: ${r.error || "unknown error"}</span></div>`;
   if (r.kind === "submit") return html`<div class="runline ok" role="status">${icon("ok")}<span><b>Submitted.</b></span></div>`;
   if (r.kind === "fill" && r.result) {
     const x = r.result;
@@ -1495,8 +1888,8 @@ function pollRun(jobId, prev) {
     if (S.drawer?.id !== jobId) return;
     if (runBusy(r)) { const el = $(".runline"); if (el) el.outerHTML = String(runLine(r)); return pollRun(jobId, r); }
     S.cache.delete(jobId);
-    if (r?.state === "done") toast(r.kind === "draft" ? "Pack drafted. Write your why-us answer, then fill the form." : "Form filled. Review it, then approve.");
-    else if (r?.state === "failed") toast(`${r.kind === "draft" ? "Draft" : "Fill"} failed: ${r.error}`, { err: true });
+    if (r?.state === "done") toast(r.kind === "draft" ? "Pack drafted. Review the why-us draft and any to-dos, then fill the form." : r.kind === "whyus" ? "Why-us drafted. Read it, edit or keep it, then fill the form." : "Form filled. Review it, then approve.");
+    else if (r?.state === "failed") toast(`${{ draft: "Draft", whyus: "Why-us draft" }[r.kind] || "Fill"} failed: ${r.error}`, { err: true });
     await afterMutation();
   }, 3000);
 }
@@ -1507,7 +1900,7 @@ async function startRun(jobId, kind, force = false) {
     const r = await confirmModal({
       title: "Draft a pack with Claude?",
       body: html`<p>Sonnet reads the posting and company brief for <b>${j.title || "this role"}</b> and writes a cover letter and answers in your voice. It runs in the background, usually a few minutes.</p>
-        <p style="margin-top:10px">It attaches your base resume PDF as is and leaves <b>why us</b> as a TODO for you. Nothing is filled or sent.</p>`,
+        <p style="margin-top:10px">It attaches your base resume PDF as is and drafts <b>why us</b> from one true link between the company and your work, for you to review. Nothing is filled or sent.</p>`,
       ok: "Draft pack",
     });
     if (!r.ok) return;
@@ -1528,6 +1921,31 @@ async function startRun(jobId, kind, force = false) {
   S.cache.delete(jobId);
   toast(kind === "draft" ? "Drafting. You can close this; it keeps going." : "Opening the form in the browser. It fills, then stops before Submit.");
   await afterMutation();
+}
+/** Draft one why-us answer in the background (pending edits save first); it lands as a draft to review. */
+async function draftWhyUs(jobId, q) {
+  if (!jobId) return;
+  const err = await savePackEdits(jobId);
+  if (err) return toast(`Not drafting: your edits did not save (${err}).`, { err: true });
+  try { await post(jobPath(jobId, "/why-us"), { question: q }); }
+  catch (e) { return toast(e.message, { err: true }); }
+  S.cache.delete(jobId);
+  toast("Drafting your why-us answer. Nothing is filled or sent.");
+  await afterMutation();
+}
+/** Keep a drafted answer as written: it stops counting as unfinished. */
+async function keepDraft(jobId, q) {
+  if (!jobId) return;
+  const err = await savePackEdits(jobId); // an edit to this answer already reviews it
+  if (err) return toast(`Not kept: your edits did not save (${err}).`, { err: true });
+  const d = S.cache.get(jobId);
+  if (d?.pack && !d.pack.drafted?.[q]) return;
+  let r;
+  try { r = await api("PUT", jobPath(jobId, "/pack"), { reviewed: [q] }); }
+  catch (e) { return toast(`Not kept: ${e.message}`, { err: true }); }
+  const wrap = $(".drawer .packtabs[data-edit]");
+  onPackSaved(jobId, r, wrap ? $$("textarea[data-pack-q]", wrap).filter((t) => t.dataset.packQ === q) : []);
+  if (r.todos.length) toast("Kept.");
 }
 function closeDrawer() {
   if (!S.drawer) return;
@@ -1629,7 +2047,7 @@ function zoom(src) {
 }
 
 function shortcuts() {
-  const rows = [[["/"], "Search every role"], [["j"], "Next item"], [["k"], "Previous item"], [["↵"], "Open selected"], [["a"], "Approve selected application"], [["x"], "Not this one"], [["s"], "Save selected role"], [["g", "t"], "Today"], [["g", "r"], "Review"], [["g", "m"], "Matches"], [["g", "o"], "Outreach"], [["g", "p"], "Pipeline"], [["g", "f"], "Profile"], [["Esc"], "Close panel"]];
+  const rows = [[["/"], "Search every role"], [["j"], "Next item"], [["k"], "Previous item"], [["↵"], "Open selected"], [["a"], "Approve selected application"], [["x"], "Not this one"], [["s"], "Save selected role"], [["g", "t"], "Today"], [["g", "b"], "Scoreboard"], [["g", "r"], "Review"], [["g", "w"], "Answers to write"], [["g", "m"], "Matches"], [["g", "o"], "Outreach"], [["g", "p"], "Pipeline"], [["g", "f"], "Profile"], [["Esc"], "Close panel"]];
   confirmModal({ title: "Keyboard shortcuts", body: html`<dl class="shortcuts">${rows.map(([keys, l]) => html`<dt>${keys.map((k) => html`<kbd>${k}</kbd>`)}</dt><dd>${l}</dd>`)}</dl>`, ok: "Got it", cancel: "Close" });
 }
 
@@ -1704,7 +2122,7 @@ document.addEventListener("keydown", async (e) => {
   const k = e.key;
   if (gPending && Date.now() - gPending < 1200) {
     gPending = 0;
-    const map = { t: "today", r: "review", m: "matches", o: "outreach", p: "pipeline", s: "search", f: "profile" };
+    const map = { t: "today", b: "scoreboard", r: "review", w: "answers", m: "matches", o: "outreach", p: "pipeline", s: "search", f: "profile" };
     if (map[k]) { e.preventDefault(); closeDrawer(); go(map[k]); }
     return;
   }
@@ -1759,6 +2177,10 @@ document.addEventListener("click", async (e) => {
     case "close-drawer": closeDrawer(); break;
     case "approve": approveJob(a.dataset.id); break;
     case "draft": case "fill": e.stopPropagation(); startRun(a.dataset.id, act); break;
+    case "whyus": draftWhyUs(a.closest(".packtabs")?.dataset.job, a.dataset.q); break;
+    case "keep-draft": keepDraft(a.closest(".packtabs")?.dataset.job, a.dataset.q); break;
+    case "refill": e.stopPropagation(); e.preventDefault(); refill(a.dataset.id); break;
+    case "todo-all": useForAll(a); break;
     case "force-run": e.stopPropagation(); startRun(a.dataset.id, a.dataset.kind, true); break;
     case "unblock": e.stopPropagation(); setBlocked(a.dataset.id, null); break;
     case "reject": rejectJob(a.dataset.id); break;
@@ -1773,7 +2195,7 @@ document.addEventListener("click", async (e) => {
     case "out-filter": S.outFilter = a.dataset.v; viewOutreach(); break;
     case "out":
       if (a.dataset.followed) updateOutreach(a.dataset.id, { followedUp: true }, "Logged. Next nudge in a week.");
-      else updateOutreach(a.dataset.id, { status: a.dataset.status }, a.dataset.status === "meeting" ? "Meeting logged. Nice." : a.dataset.status === "closed" ? "Skipped." : "Marked as replied.");
+      else updateOutreach(a.dataset.id, { status: a.dataset.status }, a.dataset.status === "meeting" ? "Meeting logged. Nice." : a.dataset.status === "closed" ? (a.dataset.msg || "Skipped.") : "Marked as replied.");
       break;
     case "out-sent": updateOutreach(a.dataset.id, { status: "sent" }, "Logged as sent. First nudge due in a week."); break;
     case "mf-remote": S.mf.remote = a.dataset.v === "1"; $$('[data-action="mf-remote"]').forEach((b) => b.setAttribute("aria-pressed", String(b === a))); viewMatches(); break;
@@ -1820,10 +2242,12 @@ document.addEventListener("click", (e) => { const t = e.target.closest(".tags");
 document.addEventListener("toggle", (e) => { if (e.target.matches?.("[data-history]")) S.historyOpen = e.target.open; }, true);
 
 // pack editors: grow with the text, save on blur or ⌘↵ / Ctrl+Enter
-document.addEventListener("input", (e) => { if (e.target.matches?.(PACK_FIELDS)) { autosize(e.target); saveState(e.target, ""); } });
+document.addEventListener("input", (e) => { if (e.target.matches?.(`${PACK_FIELDS}, ${TODO_FIELDS}`)) { autosize(e.target); saveState(e.target, ""); } });
+document.addEventListener("focusout", (e) => { if (e.target.matches?.(TODO_FIELDS)) saveTodo(e.target); });
 document.addEventListener("focusout", (e) => { if (e.target.matches?.(PACK_FIELDS) && S.drawer) savePackEdits(S.drawer.id); });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.target.matches?.(PACK_FIELDS) && S.drawer) { e.preventDefault(); savePackEdits(S.drawer.id); }
+  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.target.matches?.(TODO_FIELDS)) { e.preventDefault(); saveTodo(e.target); }
 });
 
 let debounce;

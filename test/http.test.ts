@@ -1,6 +1,6 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -147,10 +147,14 @@ test("module-backed routes answer 503 when the module is missing", async () => {
     assert.equal(r.status, 503, path);
     assert.deepEqual(r.body, { error: "module not ready" });
   }
-  // job detail still works without the pack module
+  // job detail and pipeline still work without the pack or engine module: nothing is held
   const d = await j(`/api/jobs/${enc(ID)}`, undefined, missing.url);
   assert.equal(d.status, 200);
   assert.equal(d.body.pack, undefined);
+  assert.equal(d.body.held, false);
+  const p = await j("/api/pipeline", undefined, missing.url);
+  assert.equal(p.status, 200);
+  assert.ok((p.body.items as any[]).every(a => a.held === false));
   assert.deepEqual((await j("/api/sync", undefined, missing.url)).body, { running: false });
 });
 
@@ -192,6 +196,25 @@ test("module-backed routes use the module when present", async () => {
     assert.equal(ran, 1);
     assert.equal(db.kvGet("lastSyncReport"), '{"newJobs":3}');
   } finally { await fake.close(); }
+});
+
+test("a fresh auto-sync lock: GET /api/sync reports running and POST starts nothing", async () => {
+  let ran = 0;
+  const fake = await startServer(0, {
+    uiDir,
+    importer: async (name: string) => {
+      if (name.endsWith("sync.js")) return { sync: async () => { ran++; return {}; } };
+      throw new Error("unexpected " + name);
+    },
+  });
+  try {
+    db.kvSetJson("autosync:running", { startedAt: new Date().toISOString(), pid: 1 });
+    assert.equal((await j("/api/sync", undefined, fake.url)).body.running, true);
+    assert.deepEqual((await j("/api/sync", { method: "POST", headers: H }, fake.url)).body, { started: false, running: true });
+    assert.equal(ran, 0);
+    db.kvSetJson("autosync:running", { startedAt: new Date(Date.now() - 3 * 3_600_000).toISOString(), pid: 1 }); // a run that died
+    assert.equal((await j("/api/sync", undefined, fake.url)).body.running, false);
+  } finally { db.kvSetJson("autosync:running", null); await fake.close(); }
 });
 
 test("CSRF guard on mutating routes", async () => {
@@ -371,4 +394,268 @@ test("job detail: the screenshot is the latest fill's or newer, never an empty f
   assert.equal(await shot(), undefined); // a 0-byte capture shows nothing, not the older fill
   db.addEvent(id, "filled", JSON.stringify({ summary: "no screenshot" }));
   assert.equal(await shot(), undefined);
+});
+
+test("GET /api/scoreboard: the strategy scoreboard as JSON, and the dashboard has a Scoreboard view", async () => {
+  const r = await j("/api/scoreboard");
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.week.targets, { warmAsks: 4, applications: 5 });
+  assert.deepEqual([r.body.companies, r.body.milestones, r.body.configExists], [[], [], false], "no strategy.json: the generic defaults");
+  assert.match(r.body.warnings.join(" "), /No strategy\.json yet/);
+  assert.equal(existsSync(join(home, "strategy.json")), false, "a GET never writes strategy.json");
+  assert.equal((await j("/api/scoreboard", undefined, missing.url)).status, 503, "module not ready");
+  const app = readFileSync(join(import.meta.dirname, "..", "ui", "app.js"), "utf8");
+  assert.ok(app.includes('get("/api/scoreboard")'), "ui/app.js reads the scoreboard");
+});
+
+test("GET /api/followups: every row carries its kind, and the dashboard handles each kind", async () => {
+  const o = await import("../src/outreach.js");
+  const mk = (n: string, status: "rejected" | "drafted" | "submitted") => {
+    const id = `greenhouse:fu:${n}`;
+    db.upsertJobs([{ ...job(n), id, boardSlug: "fu", company: `Fu ${n}` }]);
+    db.setApplication(id, { status });
+    return id;
+  };
+  const back = (id: number, days: number) => db.getDb().prepare("UPDATE outreach SET last_touch_at = ? WHERE id = ?")
+    .run(new Date(Date.now() - days * 86400e3).toISOString(), id);
+  const draft = o.draftOutreach({ company: "Fu 1", jobId: mk("1", "submitted"), person: "A", channel: "email", message: "hi" });
+  const held = o.draftOutreach({ company: "Fu 2", jobId: mk("2", "drafted"), person: "B", channel: "email", message: "hi" });
+  const dead = o.logOutreach({ company: "Fu 3", jobId: mk("3", "rejected"), person: "C", channel: "email" });
+  const sent = o.logOutreach({ company: "Fu 4", person: "D", channel: "email" });
+  back(draft.id, 3); back(held.id, 3); back(sent.id, 8);
+
+  const r = await j("/api/followups");
+  assert.equal(r.status, 200);
+  const kind = Object.fromEntries(r.body.map((x: any) => [x.id, x.kind]));
+  assert.deepEqual(kind, { [draft.id]: "send_or_close", [held.id]: "send_or_close", [dead.id]: "propose_close", [sent.id]: "follow_up" });
+  assert.equal(r.body.find((x: any) => x.id === held.id).waitingOn, "submit");
+  assert.equal(r.body.find((x: any) => x.id === dead.id).applicationStatus, "rejected");
+
+  const followedDraft = await post(`/api/outreach/${draft.id}`, { followedUp: true });
+  assert.equal(followedDraft.status, 400, "the dashboard cannot log a follow-up on an unsent draft");
+  assert.match(followedDraft.body.error, /unsent draft/);
+
+  // the dashboard reads the same kinds the server sends
+  const app = readFileSync(join(import.meta.dirname, "..", "ui", "app.js"), "utf8");
+  for (const k of ["send_or_close", "propose_close", "follow_up"]) assert.ok(app.includes(`"${k}"`), `ui/app.js handles kind ${k}`);
+  for (const id of [draft.id, held.id, dead.id, sent.id]) o.updateOutreach(id, { status: "closed" });
+});
+
+test("POST /api/outreach/:id message edits a draft, the list shows it, and a sent row refuses with 400", async () => {
+  const o = await import("../src/outreach.js");
+  const d = o.draftOutreach({ company: "Acme", jobId: ID, person: "Webb", channel: "email", message: "v1" });
+  const r = await post(`/api/outreach/${d.id}`, { message: "v2 from the dashboard" });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.message, "v2 from the dashboard");
+  assert.ok(Array.isArray(r.body.warnings));
+  const row = (await j("/api/outreach")).body.find((x: any) => x.id === d.id);
+  assert.equal(row.message, "v2 from the dashboard", "the Ready to send card reads this row");
+  assert.equal(row.status, "draft");
+  const empty = await post(`/api/outreach/${d.id}`, { message: " " });
+  assert.equal(empty.status, 400, "a draft-rule refusal is the user's to fix, not a server error");
+  o.updateOutreach(d.id, { status: "sent" });
+  const bad = await post(`/api/outreach/${d.id}`, { message: "v3" });
+  assert.equal(bad.status, 400);
+  assert.match(bad.body.error, /already sent/);
+  assert.equal((await j("/api/outreach")).body.find((x: any) => x.id === d.id).message, "v2 from the dashboard");
+  o.updateOutreach(d.id, { status: "closed" });
+});
+
+test("POST /api/outreach/:id: reopening a sent row as a draft, an unknown status and a non-string message are 400s that write nothing", async () => {
+  const o = await import("../src/outreach.js");
+  const s = o.logOutreach({ company: "Acme", jobId: ID, person: "Reo", channel: "email", message: "what went out" });
+  const reopen = await post(`/api/outreach/${s.id}`, { status: "draft" });
+  assert.equal(reopen.status, 400);
+  assert.match(reopen.body.error, /back to a draft/);
+  const edit = await post(`/api/outreach/${s.id}`, { message: "rewritten" });
+  assert.equal(edit.status, 400);
+  let row = (await j("/api/outreach")).body.find((x: any) => x.id === s.id);
+  assert.equal(row.status, "sent");
+  assert.equal(row.message, "what went out");
+
+  const d = o.draftOutreach({ company: "Acme", jobId: ID, person: "Bog", channel: "email", message: "v1" });
+  const bogus = await post(`/api/outreach/${d.id}`, { message: "v2", status: "bogus" });
+  assert.equal(bogus.status, 400);
+  assert.match(bogus.body.error, /Unknown status/);
+  const num = await post(`/api/outreach/${d.id}`, { message: 5 });
+  assert.equal(num.status, 400, "a wrong type is the caller's to fix, not a server error");
+  row = (await j("/api/outreach")).body.find((x: any) => x.id === d.id);
+  assert.equal(row.status, "draft");
+  assert.equal(row.message, "v1");
+  for (const id of [s.id, d.id]) o.updateOutreach(id, { status: "closed" });
+});
+
+// ---- held fills, answers to write, fill browser (dashboard upgrade 2026-11-02) ----
+
+test("held: job detail and pipeline say whether this process holds the filled form", async () => {
+  db.upsertJobs([job("5", { description: "short" }), job("6", { description: "short", company: "Initech" })]);
+  const held = "greenhouse:acme:5", gone = "greenhouse:acme:6";
+  db.setApplication(held, { status: "filled", confirmationCode: "HLD234" });
+  db.setApplication(gone, { status: "filled", confirmationCode: "GON234" });
+  const s = await startServer(0, { uiDir, runDeps: { hasPage: id => id === held } });
+  try {
+    assert.equal((await j(`/api/jobs/${enc(held)}`, undefined, s.url)).body.held, true);
+    assert.equal((await j(`/api/jobs/${enc(gone)}`, undefined, s.url)).body.held, false);
+    const items = (await j("/api/pipeline", undefined, s.url)).body.items as any[];
+    assert.equal(items.find(a => a.jobId === held).held, true);
+    assert.equal(items.find(a => a.jobId === gone).held, false);
+    assert.ok(items.every(a => typeof a.held === "boolean"));
+  } finally { await s.close(); }
+});
+
+test("held: a submit running here counts as held, so the dashboard never says nothing was submitted", async () => {
+  db.upsertJobs([job("11", { description: "short", company: "Hooli" })]);
+  const id = "greenhouse:acme:11";
+  db.setApplication(id, { status: "approved", confirmationCode: "SUB234" });
+  db.kvSet(`run:${id}`, JSON.stringify({ kind: "submit", state: "running", startedAt: new Date().toISOString(), pid: process.pid }));
+  const s = await startServer(0, { uiDir, runDeps: { hasPage: () => false } }); // the ticket is spent once Submit is pressed
+  try {
+    assert.equal((await j(`/api/jobs/${enc(id)}`, undefined, s.url)).body.held, true);
+    assert.equal(((await j("/api/pipeline", undefined, s.url)).body.items as any[]).find(a => a.jobId === id).held, true);
+    db.kvSet(`run:${id}`, JSON.stringify({ kind: "submit", state: "failed", startedAt: new Date().toISOString(), error: "x" }));
+    assert.equal((await j(`/api/jobs/${enc(id)}`, undefined, s.url)).body.held, false);
+  } finally { await s.close(); }
+});
+
+test("refill: voids a filled or approved form, refuses a submitted one and a busy job", async () => {
+  db.upsertJobs([job("12", { description: "short", company: "Pied Piper" })]);
+  const id = "greenhouse:acme:12";
+  const refill = () => post(`/api/jobs/${enc(id)}/refill`);
+  for (const status of ["filled", "approved"] as const) {
+    db.setApplication(id, { status, confirmationCode: "REF234" });
+    const r = await refill();
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.status, "drafted");
+    assert.equal(db.getApplication(id)?.confirmationCode, undefined);
+  }
+  // an agent submitted while the page showed a stale "filled": never back to drafted, so no second submit
+  db.setApplication(id, { status: "submitted", submittedAt: "2026-11-02T00:00:00.000Z" });
+  for (const status of ["submitted", "drafted", "interview"] as const) {
+    if (status !== "submitted") db.setApplication(id, { status });
+    const r = await refill();
+    assert.equal(r.status, 409, status);
+    assert.match(r.body.error, /Cannot re-fill .*expected "filled" or "approved"/);
+    assert.equal(db.getApplication(id)?.status, status);
+  }
+  db.setApplication(id, { status: "approved", confirmationCode: "REF345" });
+  db.kvSet(`run:${id}`, JSON.stringify({ kind: "submit", state: "running", startedAt: new Date().toISOString(), pid: process.pid }));
+  const busy = await refill();
+  assert.equal(busy.status, 409);
+  assert.match(busy.body.error, /Busy: a submit run is running/);
+  assert.equal(db.getApplication(id)?.status, "approved");
+  assert.equal(db.getApplication(id)?.confirmationCode, "REF345");
+  db.kvSet(`run:${id}`, JSON.stringify({ kind: "submit", state: "failed", startedAt: new Date().toISOString(), error: "x" }));
+  assert.equal((await post(`/api/jobs/${enc(id)}/refill`, undefined, { "content-type": "application/json" })).status, 403); // CSRF guard
+});
+
+test("approve: refuses a wrong code or blanks exactly as before, and says held:false with no run when no form is held", async () => {
+  const { saveFill } = await import("../src/track.js");
+  const { getRun } = await import("../src/runs.js");
+  const held = "greenhouse:acme:5", gone = "greenhouse:acme:6";
+  let submits = 0;
+  const s = await startServer(0, { uiDir, runDeps: {
+    hasPage: id => id === held,
+    submit: async jobId => { submits++; return { jobId, outcome: "submitted", detail: "Submitted (stub)" }; },
+  } });
+  try {
+    // regression: a stale code and required blanks still refuse, and nothing starts
+    const wrong = await j(`/api/jobs/${enc(held)}/approve`, { method: "POST", headers: H, body: JSON.stringify({ code: "WRONG9" }) }, s.url);
+    assert.equal(wrong.status, 400);
+    assert.match(wrong.body.error, /filled again since you looked/);
+    const none = await j(`/api/jobs/${enc(held)}/approve`, { method: "POST", headers: H, body: "{}" }, s.url);
+    assert.equal(none.status, 400);
+    saveFill(held, { at: "2026-11-02T00:00:00.000Z", code: "HLD234", filled: [], blanks: ["Phone"], failed: [] });
+    const blank = await j(`/api/jobs/${enc(held)}/approve`, { method: "POST", headers: H, body: JSON.stringify({ code: "HLD234" }) }, s.url);
+    assert.equal(blank.status, 400);
+    assert.match(blank.body.error, /required fields are blank on the form: Phone/);
+    assert.equal(db.getApplication(held)?.status, "filled");
+    assert.equal(getRun(held), undefined);
+    assert.equal(submits, 0);
+
+    // not held: approve() still records the yes, but no submit starts and the response says so
+    const ap = await j(`/api/jobs/${enc(gone)}/approve`, { method: "POST", headers: H, body: JSON.stringify({ code: "GON234" }) }, s.url);
+    assert.equal(ap.status, 200);
+    assert.equal(ap.body.status, "approved");
+    assert.equal(ap.body.held, false);
+    assert.equal(ap.body.run, undefined);
+    assert.equal(getRun(gone), undefined);
+    assert.equal(submits, 0);
+
+    // held: the dashboard presses Submit on the form it holds
+    saveFill(held, { at: "2026-11-02T00:00:00.000Z", code: "HLD234", filled: [], blanks: [], failed: [] });
+    const go = await j(`/api/jobs/${enc(held)}/approve`, { method: "POST", headers: H, body: JSON.stringify({ code: "HLD234" }) }, s.url);
+    assert.equal(go.status, 200);
+    assert.equal(go.body.held, true);
+    assert.equal(go.body.run.kind, "submit");
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(submits, 1);
+  } finally { await s.close(); }
+});
+
+test("GET /api/todos groups one question across packs and leaves out filled and submitted ones", async () => {
+  db.upsertJobs([7, 8, 9, 10].map(n => job(String(n), { description: "short", company: `Co${n}` })));
+  const ids = [7, 8, 9, 10].map(n => `greenhouse:acme:${n}`);
+  const pack = (id: string, answers: Record<string, string>, coverLetter?: string) =>
+    writeFileSync(join(packDir(id), "pack.json"), JSON.stringify({ jobId: id, resume: { name: "Jane Doe", contact: {}, experience: [], education: [] },
+      answers, ...(coverLetter ? { coverLetter } : {}), warnings: [], createdAt: "2026-11-01T00:00:00.000Z" }));
+  pack(ids[0], { "Why us?": "TODO (you): one true reason.", "Start?": "Two weeks", "Relocate?": "" });
+  pack(ids[1], { "Why us?": "TODO (you): why this team.", "Start?": "Two weeks" }, "Dear Co8,\nTODO (you): opening line");
+  pack(ids[2], { "Why us?": "TODO (you): left over" }); // filled: its form is open, not a to-do here
+  pack(ids[3], { "Why us?": "TODO (you): left over" }); // submitted
+  db.setApplication(ids[0], { status: "drafted" });
+  db.setApplication(ids[1], { status: "saved" });
+  db.setApplication(ids[2], { status: "filled", confirmationCode: "TOD234" });
+  db.setApplication(ids[3], { status: "submitted" });
+
+  const r = await j("/api/todos");
+  assert.equal(r.status, 200);
+  const mine = (r.body as any[]).map(g => ({ ...g, jobs: g.jobs.filter((x: any) => ids.includes(x.jobId)) })).filter(g => g.jobs.length);
+  const why = mine.find(g => g.question === "Why us?");
+  assert.deepEqual(why.jobs.map((x: any) => x.jobId).sort(), [ids[0], ids[1]]);
+  const first = why.jobs.find((x: any) => x.jobId === ids[0]);
+  assert.equal(first.company, "Co7");
+  assert.equal(first.title, "Engineer 7");
+  assert.equal(first.current, "TODO (you): one true reason.");
+  assert.deepEqual(mine.find(g => g.question === "Relocate?").jobs.map((x: any) => x.jobId), [ids[0]]);
+  const cover = mine.find(g => g.question === "Cover letter");
+  assert.equal(cover.cover, true);
+  assert.equal(cover.jobs[0].jobId, ids[1]);
+  assert.match(cover.jobs[0].current, /opening line/);
+  assert.ok(!mine.some(g => g.question === "Start?"));
+  assert.ok(!(r.body as any[]).some(g => g.jobs.some((x: any) => x.jobId === ids[2] || x.jobId === ids[3])));
+
+  // answering goes through the existing PUT pack: the question drops out of the list
+  const put = await j(`/api/jobs/${enc(ids[0])}/pack`, { method: "PUT", headers: H, body: JSON.stringify({ answers: { "Why us?": "I use your product every week." } }) });
+  assert.equal(put.status, 200, JSON.stringify(put.body));
+  const after = (await j("/api/todos")).body as any[];
+  assert.deepEqual(after.find(g => g.question === "Why us?").jobs.filter((x: any) => ids.includes(x.jobId)).map((x: any) => x.jobId), [ids[1]]);
+  assert.equal((await j("/api/todos", undefined, missing.url)).status, 503);
+});
+
+test("GET /api/browser: one probe of the fill browser's DevTools port, cached", async () => {
+  const prev = process.env.OPENAPPLY_CDP_PORT;
+  const { createServer } = await import("node:http");
+  const fake = createServer((req, res) => { res.writeHead(req.url === "/json/version" ? 200 : 404); res.end("{}"); });
+  await new Promise<void>(ok => fake.listen(0, "127.0.0.1", () => ok()));
+  const fakePort = (fake.address() as any).port as number;
+  try {
+    process.env.OPENAPPLY_CDP_PORT = "9444"; // closed: nothing listens there in tests
+    const closed = await startServer(0, { uiDir });
+    try {
+      const r = await j("/api/browser", undefined, closed.url);
+      assert.equal(r.status, 200);
+      assert.deepEqual(r.body, { up: false, port: 9444 });
+    } finally { await closed.close(); }
+
+    process.env.OPENAPPLY_CDP_PORT = String(fakePort);
+    const s = await startServer(0, { uiDir });
+    try {
+      assert.deepEqual((await j("/api/browser", undefined, s.url)).body, { up: true, port: fakePort });
+      await new Promise<void>(ok => fake.close(() => ok()));
+      assert.deepEqual((await j("/api/browser", undefined, s.url)).body, { up: true, port: fakePort }); // cached for 10 s
+    } finally { await s.close(); }
+  } finally {
+    if (prev === undefined) delete process.env.OPENAPPLY_CDP_PORT; else process.env.OPENAPPLY_CDP_PORT = prev;
+    fake.close();
+  }
 });

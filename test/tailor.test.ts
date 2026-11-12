@@ -183,10 +183,33 @@ test("concurrent updatePack calls are serialized: an answer saved during a lette
   assert.equal(b.coverLetter, a.coverLetter, "the second edit was read after the first was written");
 });
 
+test("an answer or letter naming another pipeline company is flagged; this company and past employers are not", async () => {
+  db.upsertJobs([{ id: "greenhouse:initech:1", ats: "greenhouse", boardSlug: "initech", company: "Initech", title: "FDE",
+    location: "NYC", remote: false, description: "x", url: "u", applyUrl: "u" }]);
+  db.setApplication("greenhouse:initech:1", { status: "drafted" });
+  const id = "greenhouse:globex:4";
+  db.upsertJobs([{ id, ats: "greenhouse", boardSlug: "globex", company: "Globex", title: "FDE", location: "NYC", remote: false, description: "x", url: "u", applyUrl: "u" }]);
+  const pack = await tailor.savePack(id, { resume: master, answers: { "What do you know about us?": "I have used Initech's API for two years.", "Start date?": "Two weeks" } });
+  assert.ok(pack.warnings.some(w => /^Answer to "What do you know about us\?" names Initech, another company in your pipeline: rewrite it for Globex/.test(w)), pack.warnings.join("\n"));
+  const fixed = await tailor.updatePack(id, { answers: { "What do you know about us?": "I have used Globex's API at Acme Robotics; initech-style naming is fine." } });
+  assert.ok(!fixed.warnings.some(w => /another company in your pipeline/.test(w)), fixed.warnings.join("\n"));
+});
+
 test("packTodos: TODO placeholders and blank answers are unfinished", () => {
   assert.deepEqual(tailor.packTodos({ answers: { a: "todo (sam): x", b: "", c: "  \n ", d: "Done" }, coverLetter: "Hi TODO (you)" }), ["a", "b", "c", "Cover letter"]);
   assert.deepEqual(tailor.packTodos({ answers: { d: "Done" } }), []);
   assert.deepEqual(tailor.packTodos(undefined), []);
+});
+
+test("savePack warns at save time when the user keeps their own resume PDF and resume_pdf was left out", async () => {
+  const { writeFileSync } = await import("node:fs");
+  const own = join(process.env.OPENAPPLY_HOME!, "Jane_Doe.pdf");
+  writeFileSync(own, "%PDF-1.5 user build");
+  const NO_PDF = /No resume_pdf: .*fill refuses it/;
+  assert.ok(!(await tailor.savePack(JOB, { resume: master })).warnings.some(w => NO_PDF.test(w)), "no PDF of their own: the rendered one is fine");
+  profile.saveProfile({ resumePdf: own });
+  assert.ok((await tailor.savePack(JOB, { resume: master })).warnings.some(w => NO_PDF.test(w)));
+  assert.ok(!(await tailor.savePack(JOB, { resume: master, resumePdf: own })).warnings.some(w => NO_PDF.test(w)));
 });
 
 test("packTodos: a marker naming someone other than \"you\" (older packs) still counts as unfinished", () => {

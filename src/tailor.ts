@@ -2,7 +2,7 @@ import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { commitmentPlace, suggest, lookup, similarity, toDate, MATCH_MIN, type MapContext } from "./apply/fieldmap.js";
 import { getJobFull } from "./details.js";
-import { addEvent, getApplication, getJob, setApplication } from "./db.js";
+import { addEvent, getApplication, getJob, listApplications, setApplication } from "./db.js";
 import { voidFill } from "./track.js";
 import { packDir, packPath, paths } from "./paths.js";
 import { exclusive } from "./lock.js";
@@ -13,7 +13,8 @@ import { coverLetterHtml } from "./render/cover.js";
 import { coverLetterTex } from "./render/cover-tex.js";
 import { resumeHtml } from "./render/resume.js";
 import { truthCheck, voiceCheck } from "./truth.js";
-import type { ApplicationPack, ApplicationStatus, FormField, Job, Profile, Resume } from "./types.js";
+import { isWhyUs, whyUsCheck } from "./whyus-check.js";
+import type { ApplicationPack, ApplicationStatus, DraftedAnswer, FormField, Job, Profile, Resume } from "./types.js";
 
 /** Sent or later: a new pack never moves these back to drafted, and dashboard edits are refused. */
 const SENT = new Set<ApplicationStatus>(["submitted", "needs_human", "interview", "offer", "rejected", "withdrawn", "ghosted"]);
@@ -22,11 +23,13 @@ const formOpen = (s?: ApplicationStatus) => s === "filled" || s === "approved";
 
 const TODO = /\btodo \([^()\n]{1,30}\)/i; // any short owner, so packs written with an older owner-named marker still count
 /**
- * What is still unfinished in a pack: answers holding a "TODO (you)" placeholder or left blank, and a cover
- * letter with a TODO. Fill refuses while this is non-empty (HTTP route and engine alike).
+ * What is still unfinished in a pack: answers holding a "TODO (you)" placeholder or left blank, drafted answers the
+ * user has not reviewed (pack.drafted), and a cover letter with a TODO. Fill refuses while this is non-empty (HTTP
+ * route and engine alike).
  */
-export function packTodos(pack: { answers?: Record<string, string>; coverLetter?: string } | undefined): string[] {
-  const names = Object.entries(pack?.answers ?? {}).filter(([, a]) => TODO.test(String(a)) || !String(a ?? "").trim()).map(([q]) => q);
+export function packTodos(pack: { answers?: Record<string, string>; coverLetter?: string; drafted?: Record<string, unknown> } | undefined): string[] {
+  const names = Object.entries(pack?.answers ?? {})
+    .filter(([q, a]) => TODO.test(String(a)) || !String(a ?? "").trim() || Object.hasOwn(pack?.drafted ?? {}, q)).map(([q]) => q);
   if (pack?.coverLetter && TODO.test(pack.coverLetter)) names.push("Cover letter");
   return names;
 }
@@ -96,7 +99,7 @@ export async function tailoringBrief(jobId: string): Promise<{
     voiceSamples.length
       ? "Write in the user's own voice. Voice samples are included below: match this voice, sentence length and vocabulary. Do not sound more polished than they do."
       : "No voice samples are saved. Ask the user for a short paragraph they wrote themselves (saved as profile.voiceSamples) so drafts sound like them, or keep the prose plain and short.",
-    "For free-text questions like \"why this company\" or \"why you\", do NOT invent enthusiasm. Use profile.story if it answers the question; otherwise ask the user for one specific personal reason and list it in needsUserInput.",
+    "For free-text questions like \"why this company\" or \"why you\", do NOT invent enthusiasm. Save a why-us question as \"TODO (you): one specific, true reason.\", then call draft_why_us: it drafts one true link between the company and the user's work for them to review, or says there is none.",
     "Prefer one focused narrative for this role over covering everything. Cut experience that does not support it.",
     "After saving, check the warnings returned by save_pack and fix anything flagged as a new number, employer, title or date.",
   ];
@@ -132,7 +135,8 @@ export async function tailoringBrief(jobId: string): Promise<{
   return { job, master, profile, rules, formQuestions: real, questionsHint, needsUserInput, voiceSamples };
 }
 
-const resumeSource = () => (existsSync(paths.resumeSource) ? readFileSync(paths.resumeSource, "utf8") : "");
+/** The resume's source text plus the user's own proof points (true things not on the resume), for the truth guard. */
+const resumeSource = () => [existsSync(paths.resumeSource) ? readFileSync(paths.resumeSource, "utf8") : "", ...(loadProfile()?.proofPoints ?? [])].join("\n");
 
 /** Truth guard plus voice guard over everything a reader sees: the resume, the letter and the answers. */
 function checkPack(master: Resume, source: string, resume: Resume, coverLetter: string | undefined, answers: Record<string, string>, company: string): string[] {
@@ -142,11 +146,40 @@ function checkPack(master: Resume, source: string, resume: Resume, coverLetter: 
   const prose = [resume.summary, ...Object.values(answers)].filter(Boolean) as string[];
   if (prose.length) warnings.push(...voiceCheck(prose.join("\n\n")));
   if (coverLetter) warnings.push(...voiceCheck(coverLetter, company));
+  warnings.push(...otherCompanyCheck(master, coverLetter, answers, company));
+  const avoid = loadProfile()?.avoidClaims;
+  for (const [q, a] of Object.entries(answers)) {
+    if (a && !TODO.test(a) && isWhyUs(q, company)) warnings.push(...whyUsCheck(a, { question: q, company, avoid }));
+  }
   if (coverLetter) {
     const n = coverLetter.trim().split(/\s+/).length;
     if (n > 300) warnings.push(`Cover letter is ${n} words; aim for 150 to 250`);
   }
   return warnings;
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * An answer or letter that names another company in the pipeline was likely written for that one (an answer copied
+ * across packs). Names as written, whole words, so a lowercase common word never matches a company of the same name; past employers never count.
+ */
+function otherCompanyCheck(master: Resume, coverLetter: string | undefined, answers: Record<string, string>, company: string): string[] {
+  const norm = (s: string) => s.trim().toLowerCase();
+  const skip = new Set([company, ...(master.experience ?? []).map(e => e.company)].filter(Boolean).map(norm));
+  const others = [...new Set(listApplications().map(a => a.job?.company?.trim() ?? ""))]
+    .filter(n => n.length >= 3 && !skip.has(norm(n)))
+    .map(n => ({ n, re: new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRe(n)}(?![\\p{L}\\p{N}])`, "u") }));
+  if (!others.length) return [];
+  const w: string[] = [];
+  const named = (text: string) => others.filter(o => o.re.test(text)).map(o => o.n);
+  for (const [q, text] of Object.entries(answers)) {
+    const hit = named(text ?? "");
+    if (hit.length) w.push(`Answer to "${q}" names ${hit.join(", ")}, another company in your pipeline: rewrite it for ${company}`);
+  }
+  const hit = coverLetter ? named(coverLetter) : [];
+  if (hit.length) w.push(`Cover letter names ${hit.join(", ")}, another company in your pipeline: rewrite it for ${company}`);
+  return w;
 }
 
 /**
@@ -191,6 +224,10 @@ async function savePackInner(
 
   const dir = packDir(jobId);
   const pack: ApplicationPack = { jobId, resume: input.resume, coverLetter: input.coverLetter, answers, warnings, createdAt: new Date().toISOString() };
+  // A drafted answer saved again unchanged is still unreviewed: keep its flag so it cannot pass as finished.
+  const prev = loadPack(jobId);
+  const kept = Object.entries(prev?.drafted ?? {}).filter(([q]) => answers[q] !== undefined && answers[q] === prev!.answers[q]);
+  if (kept.length) pack.drafted = Object.fromEntries(kept);
 
   // The user's own finished PDF wins: upload it under its own filename, never re-render over it.
   let pages = 1;
@@ -203,6 +240,9 @@ async function savePackInner(
     pack.resumePdf = join(dir, "resume.pdf");
     pages = r.pages;
     if (r.pages > 1) warnings.push(`Resume renders at ${r.pages} pages; cut it to one page`);
+    if (profile?.resumePdf || Object.keys(profile?.resumes ?? {}).length) {
+      warnings.push("No resume_pdf: this pack uses OpenApply's rendered resume, and fill refuses it because you keep your own PDF. Save again with resume_pdf");
+    }
   }
   if (input.coverLetter) {
     const c = await renderCoverLetter(input.coverLetter, profile, job, dir);
@@ -292,11 +332,17 @@ export function seedCommitments(jobId: string): string[] {
  * voice guards, re-renders the letter PDF only when its text changed, and never touches the resume, its PDF
  * or createdAt. Runs under the job's lock and reads the pack inside it, so concurrent edits never drop one.
  */
-export function updatePack(jobId: string, patch: { answers?: Record<string, string>; coverLetter?: string }): Promise<ApplicationPack> {
+/**
+ * `reviewed` keeps drafted answers as they are (the user read them; a no-honest-link draft must be edited instead), and
+ * `drafted` marks answers just written by the why-us drafter as awaiting review. Editing a drafted answer reviews it.
+ */
+export interface PackPatch { answers?: Record<string, string>; coverLetter?: string; reviewed?: string[]; drafted?: Record<string, DraftedAnswer> }
+
+export function updatePack(jobId: string, patch: PackPatch): Promise<ApplicationPack> {
   return exclusive(jobId, () => updatePackInner(jobId, patch));
 }
 
-async function updatePackInner(jobId: string, patch: { answers?: Record<string, string>; coverLetter?: string }): Promise<ApplicationPack> {
+async function updatePackInner(jobId: string, patch: PackPatch): Promise<ApplicationPack> {
   const job = getJob(jobId);
   if (!job) throw new Error(`Unknown job: ${jobId}`);
   const prev = loadPack(jobId);
@@ -304,21 +350,32 @@ async function updatePackInner(jobId: string, patch: { answers?: Record<string, 
   const status = getApplication(jobId)?.status;
   if (status && SENT.has(status)) throw new Error(`Cannot edit ${jobId}: already ${status}`);
   const reopen = formOpen(status);
-  const unknown = Object.keys(patch.answers ?? {}).filter(q => !Object.hasOwn(prev.answers ?? {}, q));
+  const unknown = [...Object.keys(patch.answers ?? {}), ...(patch.reviewed ?? [])].filter(q => !Object.hasOwn(prev.answers ?? {}, q));
   if (unknown.length) throw new Error(`Cannot edit ${jobId}: not a question in this pack: ${unknown.join(", ")}`);
   const master = loadResume();
   if (!master) throw new Error("No master resume yet. Import one first.");
 
   const answers = { ...prev.answers, ...patch.answers };
-  const edited = Object.keys(patch.answers ?? {}).filter(q => prev.answers[q] !== answers[q]).length;
+  const editedQs = Object.keys(patch.answers ?? {}).filter(q => prev.answers[q] !== answers[q]);
+  const edited = editedQs.length;
   const coverLetter = patch.coverLetter === undefined ? prev.coverLetter : patch.coverLetter.trim() || undefined;
   const letterChanged = (coverLetter ?? "") !== (prev.coverLetter ?? "");
-  if (!edited && !letterChanged) return prev;
+  const drafted = { ...prev.drafted };
+  for (const q of editedQs) delete drafted[q];
+  const kept = (patch.reviewed ?? []).filter(q => Object.hasOwn(drafted, q));
+  for (const q of kept) {
+    if (drafted[q].noLink) throw new Error(`Cannot keep "${q}" as drafted: no honest link was found, so rewrite it in your own words`);
+    delete drafted[q];
+  }
+  const newDrafts = Object.keys(patch.drafted ?? {});
+  Object.assign(drafted, patch.drafted);
+  if (!edited && !letterChanged && !kept.length && !newDrafts.length) return prev;
 
   const warnings = checkPack(master, resumeSource(), prev.resume, coverLetter, answers, job.company);
   // render notes (page counts, LaTeX fallback) come from rendering, not from the text checks: keep the ones still true
   warnings.push(...prev.warnings.filter(w => /^Resume renders at/.test(w) || (!letterChanged && /^Cover letter render/.test(w))));
   const pack: ApplicationPack = { ...prev, answers, coverLetter, warnings, updatedAt: new Date().toISOString() };
+  if (Object.keys(drafted).length) pack.drafted = drafted; else delete pack.drafted;
   if (letterChanged && coverLetter) {
     const c = await renderCoverLetter(coverLetter, loadProfile(), job, packDir(jobId));
     pack.coverLetterPdf = c.pdf;
@@ -327,7 +384,9 @@ async function updatePackInner(jobId: string, patch: { answers?: Record<string, 
 
   writePack(jobId, pack);
   if (reopen) voidFill(jobId); // the open form no longer matches: fill again
-  addEvent(jobId, "pack", `Edited in dashboard: ${edited} answer(s)${letterChanged ? ", cover letter" : ""}, ${warnings.length} warning(s)${reopen ? `, ${status} form voided: fill again` : ""}`);
+  const voided = reopen ? `, ${status} form voided: fill again` : "";
+  if (newDrafts.length) addEvent(jobId, "pack", `Why-us drafted for your review: ${newDrafts.join(", ")}${voided}`);
+  else addEvent(jobId, "pack", `Edited in dashboard: ${edited} answer(s)${letterChanged ? ", cover letter" : ""}${kept.length ? `, ${kept.length} draft(s) kept` : ""}, ${warnings.length} warning(s)${voided}`);
   return pack;
 }
 

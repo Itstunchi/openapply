@@ -13,6 +13,9 @@ const HELP = `openapply: free, local job-search agent toolkit
   openapply search <words...>    search open roles
   openapply matches [n]          roles ranked against your profile
   openapply import-history <file>  record past applications from JSON ([...] or {"records": [...]})
+  openapply outcomes --json <file>  record employer replies read from mail ([...] or {"items": [...]}), prints the report as JSON
+  openapply scoreboard [--json]  this week's sends and conversations against the strategy (strategy.json), 48-hour flags, follow-ups, the gate
+  openapply scoreboard --init-config [file]  write strategy.json from a strategy file (or the generic defaults); never overwrites
   openapply ui [port]            open the review dashboard (default 4646)
   openapply mcp                  run the MCP server on stdio
   openapply doctor               check the install
@@ -43,6 +46,8 @@ async function main() {
       console.log("feeds:", r.feeds);
       const s = db.jobStats();
       console.log(`index: ${s.open} open roles at ${s.companies} companies`);
+      db.kvSet("lastSyncReport", JSON.stringify(r)); // the dashboard's sync panel shows auto-sync runs too
+      if (r.ok === 0) process.exitCode = 1; // every board failed (offline?): autosync:last records a failure
       return;
     }
     case "search": {
@@ -67,10 +72,39 @@ async function main() {
       console.log(`created ${r.created}, attached ${r.attached}, unchanged ${r.unchanged}`);
       return;
     }
+    case "outcomes": {
+      // Fed by the inbox sweep: forward-only and idempotent by source_id, so a replayed file is a no-op.
+      const at = rest.indexOf("--json");
+      const file = at >= 0 ? rest[at + 1] : undefined;
+      if (!file) throw new Error("Usage: openapply outcomes --json <file>  (file: [...] or {\"items\": [...]})");
+      const data = JSON.parse(readFileSync(file, "utf8"));
+      const items = Array.isArray(data) ? data : data?.items;
+      if (!Array.isArray(items)) throw new Error(`${file}: expected an array of outcome items, or {"items": [...]}`);
+      const { applyOutcomes } = await import("./outcomes.js");
+      console.log(JSON.stringify(applyOutcomes(items), null, 2));
+      return;
+    }
+    case "scoreboard": {
+      const init = rest.indexOf("--init-config");
+      if (init >= 0) {
+        const { initStrategy } = await import("./strategy.js");
+        const from = rest[init + 1] && !rest[init + 1].startsWith("--") ? rest[init + 1] : undefined;
+        console.log(`wrote ${initStrategy(from).path}${from ? ` from ${from}` : " with the built-in defaults"}`);
+        return;
+      }
+      const { strategyScoreboard, scoreboardText } = await import("./scoreboard.js");
+      const sb = strategyScoreboard();
+      console.log(rest.includes("--json") ? JSON.stringify(sb, null, 2) : scoreboardText(sb));
+      return;
+    }
     case "ui": {
       const { startServer } = await import("./server/http.js");
-      const s = await startServer(Number(rest[0]) || Number(process.env.OPENAPPLY_PORT) || 4646);
+      const port = Number(rest[0]) || Number(process.env.OPENAPPLY_PORT) || 4646;
+      const s = await startServer(port);
       console.log(`OpenApply dashboard: ${s.url}  (Ctrl+C to stop)`);
+      // Keeps the index under a day old while the main dashboard runs; previews on other ports leave it alone.
+      const { autoSyncWanted, startAutoSync } = await import("./autosync.js");
+      if (autoSyncWanted(port)) startAutoSync();
       // A restart or Ctrl+C takes the fill browser with it; otherwise Dia lives on, orphaned, with every old tab.
       for (const sig of ["SIGTERM", "SIGINT"] as const) process.once(sig, () => {
         setTimeout(() => process.exit(0), 15_000).unref(); // Dia takes ~11 s to close; launchd kills at 20 s

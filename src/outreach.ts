@@ -1,6 +1,7 @@
-import { addEvent, getDb, getJob } from "./db.js";
+import { addEvent, getApplication, getDb, getJob } from "./db.js";
 import { loadProfile } from "./profile.js";
-import type { Job, Outreach } from "./types.js";
+import { voiceCheck } from "./truth.js";
+import type { ApplicationStatus, Job, Outreach } from "./types.js";
 
 type Row = Record<string, any>;
 const now = () => new Date().toISOString();
@@ -44,19 +45,56 @@ export function logOutreach(input: LogOutreachInput): Outreach {
 /** LinkedIn's connection-request note limit. A LinkedIn draft is that note: the longer ask waits until they accept. */
 export const LINKEDIN_NOTE_MAX = 300;
 
-/** Queue a message for the user to send. It waits in the dashboard until they mark it sent. */
-export function draftOutreach(input: Omit<LogOutreachInput, "sentAt">): Outreach {
-  if (!input.message?.trim()) throw new Error("A draft needs the message text");
-  const len = input.message.trim().length;
-  if (/linkedin/i.test(input.channel) && len > LINKEDIN_NOTE_MAX) {
+/** The rules every draft's text meets, when written and when edited. Returns the voice notes (never blocking). */
+function checkDraftMessage(message: string | undefined, channel: string, company: string): string[] {
+  if (typeof message !== "string" || !message.trim()) throw new Error("A draft needs the message text");
+  const len = message.trim().length;
+  if (/linkedin/i.test(channel) && len > LINKEDIN_NOTE_MAX) {
     throw new Error(`A LinkedIn draft is a connection note: ${LINKEDIN_NOTE_MAX} characters max, this one is ${len}. Cut it to one fact and "Would love to connect"; save the ask for after they accept.`);
   }
-  return insertOutreach(input, "draft");
+  return voiceCheck(message, company);
 }
 
-export function updateOutreach(id: number, patch: { status?: Outreach["status"]; notes?: string; followedUp?: boolean }): Outreach {
+/** Queue a message for the user to send. It waits in the dashboard until they mark it sent. */
+export function draftOutreach(input: Omit<LogOutreachInput, "sentAt">): Outreach & { warnings: string[] } {
+  const warnings = checkDraftMessage(input.message, input.channel, input.company);
+  return { ...insertOutreach(input, "draft"), warnings };
+}
+
+/** The statuses a caller can move a row to. A draft is only ever made by draft_outreach, never by reopening a row. */
+const SET_STATUSES: Outreach["status"][] = ["sent", "replied", "meeting", "no_reply", "closed"];
+
+/**
+ * Change an outreach row. `message` rewrites the text of an unsent draft only (the voice check runs again and its
+ * notes come back as `warnings`); a sent message is the record of what went out and is never rewritten.
+ */
+export function updateOutreach(id: number, patch: { status?: Outreach["status"]; notes?: string; followedUp?: boolean; message?: string }): Outreach & { warnings?: string[] } {
   const cur = getOutreach(id);
   if (!cur) throw new Error(`No outreach with id ${id}`);
+  if (patch.status !== undefined && patch.status !== cur.status) {
+    if (patch.status === "draft") {
+      throw new Error(`Cannot edit outreach ${id} to ${cur.person} back to a draft: it is ${cur.status}, and a sent message is the record of what went out. Draft a new message instead.`);
+    }
+    if (!SET_STATUSES.includes(patch.status)) throw new Error(`Unknown status ${JSON.stringify(patch.status)} for outreach ${id}: use one of ${SET_STATUSES.join(", ")}.`);
+  }
+  if (patch.followedUp && cur.status === "draft") {
+    throw new Error(`Cannot follow up on an unsent draft: outreach ${id} to ${cur.person} was never sent. Mark it sent first; a follow-up only counts after the first message went out.`);
+  }
+  let warnings: string[] | undefined;
+  if (patch.message !== undefined) {
+    if (cur.status !== "draft") {
+      throw new Error(cur.status === "closed"
+        ? `Cannot edit outreach ${id} to ${cur.person}: it is closed, and only a draft's text can change. Draft a new message instead.`
+        : `Cannot edit outreach ${id} to ${cur.person}: it was already sent (${cur.status}), and its message is the record of what went out. Only a draft's text can change; log a follow-up instead.`);
+    }
+    warnings = checkDraftMessage(patch.message, cur.channel, cur.company);
+    if (patch.message !== cur.message) {
+      // status = 'draft' in the write too: the MCP server and the dashboard are separate processes on one database.
+      const res = getDb().prepare("UPDATE outreach SET message = ? WHERE id = ? AND status = 'draft'").run(patch.message, id);
+      if (res.changes === 0) throw new Error(`Cannot edit outreach ${id} to ${cur.person}: it stopped being a draft while this edit was in flight. Only a draft's text can change.`);
+      if (cur.jobId) addEvent(cur.jobId, "outreach", `draft edited: ${cur.channel} to ${cur.person} at ${cur.company}${warnings.length ? ` (${warnings.length} voice note${warnings.length > 1 ? "s" : ""})` : ""}`);
+    }
+  }
   const status = patch.status ?? cur.status;
   const sending = cur.status === "draft" && status === "sent";
   const followUps = cur.followUps + (patch.followedUp ? 1 : 0);
@@ -70,36 +108,93 @@ export function updateOutreach(id: number, patch: { status?: Outreach["status"];
     }
     if (patch.followedUp) addEvent(cur.jobId, "outreach", `follow-up ${followUps} to ${cur.person}`);
   }
-  return getOutreach(id)!;
+  const out = getOutreach(id)!;
+  return warnings ? { ...out, warnings } : out;
 }
 
-export function listOutreach(filter: { company?: string; status?: Outreach["status"]; jobId?: string } = {}): Outreach[] {
+/** An outreach row with the status of the application it is about, when it is linked to one. */
+export type OutreachRow = Outreach & { applicationStatus?: ApplicationStatus };
+
+/** Attach each linked application's status, looking each job up once. */
+function withAppStatus(rows: Outreach[]): OutreachRow[] {
+  const seen = new Map<string, ApplicationStatus | undefined>();
+  return rows.map(o => {
+    if (!o.jobId) return o;
+    if (!seen.has(o.jobId)) seen.set(o.jobId, getApplication(o.jobId)?.status);
+    const applicationStatus = seen.get(o.jobId);
+    return applicationStatus ? { ...o, applicationStatus } : o;
+  });
+}
+
+export function listOutreach(filter: { company?: string; status?: Outreach["status"]; jobId?: string } = {}): OutreachRow[] {
   const where: string[] = [];
   const args: any[] = [];
   if (filter.company) { where.push("lower(company) = lower(?)"); args.push(filter.company); }
   if (filter.status) { where.push("status = ?"); args.push(filter.status); }
   if (filter.jobId) { where.push("job_id = ?"); args.push(filter.jobId); }
   const w = where.length ? `WHERE ${where.join(" AND ")}` : "";
-  return (getDb().prepare(`SELECT * FROM outreach ${w} ORDER BY last_touch_at DESC, id DESC`).all(...args) as Row[])
-    .map(rowToOutreach);
+  return withAppStatus((getDb().prepare(`SELECT * FROM outreach ${w} ORDER BY last_touch_at DESC, id DESC`).all(...args) as Row[])
+    .map(rowToOutreach));
 }
 
-export type DueFollowUp = Outreach & { daysSinceTouch: number; suggestion: string };
+export type DueKind = "send_or_close" | "propose_close" | "follow_up";
+export type DueFollowUp = OutreachRow & { kind: DueKind; daysSinceTouch: number; suggestion: string; waitingOn?: "submit" };
 
-/** Touches in 'sent' that are stale. Ones that used up their follow-ups are closed as no_reply. */
-export function dueFollowUps(opts: { days?: number; maxFollowUps?: number } = {}): DueFollowUp[] {
+/** Application states before it goes in: a note saying "just applied" would not be true yet. */
+const PRE_SUBMIT: ApplicationStatus[] = ["saved", "drafted", "filled", "approved", "needs_human"];
+/** Application states after it went in: a draft written before then may say something no longer true. */
+const POST_SUBMIT: ApplicationStatus[] = ["submitted", "interview", "offer", "ghosted"];
+/** Application states that make outreach about the role moot. */
+const DEAD: ApplicationStatus[] = ["rejected", "withdrawn"];
+const KIND_ORDER: DueKind[] = ["send_or_close", "propose_close", "follow_up"];
+
+/**
+ * What needs a decision in outreach, most urgent first:
+ * - send_or_close: drafts left unsent for draftDays or more (held while their application is not submitted yet);
+ * - propose_close: drafts or sent rows whose application was rejected or withdrawn (any age, never closed here);
+ * - follow_up: 'sent' rows quiet for `days` or more. Sent rows that used up their follow-ups are closed as no_reply
+ *   (with `readOnly`, they are left alone and simply not listed).
+ */
+export function dueFollowUps(opts: { days?: number; draftDays?: number; maxFollowUps?: number; readOnly?: boolean } = {}): DueFollowUp[] {
   const days = opts.days ?? 7;
+  const draftDays = opts.draftDays ?? 2;
   const max = opts.maxFollowUps ?? 3;
-  const cutoff = new Date(Date.now() - days * DAY).toISOString();
-  const stale = (getDb().prepare("SELECT * FROM outreach WHERE status = 'sent' AND last_touch_at <= ? ORDER BY last_touch_at")
-    .all(cutoff) as Row[]).map(rowToOutreach);
+  const cutoff = (d: number) => new Date(Date.now() - d * DAY).toISOString();
+  const open = withAppStatus((getDb().prepare("SELECT * FROM outreach WHERE status IN ('draft', 'sent') ORDER BY last_touch_at, id")
+    .all() as Row[]).map(rowToOutreach));
   const due: DueFollowUp[] = [];
-  for (const o of stale) {
-    if (o.followUps >= max) { updateOutreach(o.id, { status: "no_reply" }); continue; }
+  for (const o of open) {
     const daysSinceTouch = Math.floor((Date.now() - Date.parse(o.lastTouchAt)) / DAY);
-    due.push({ ...o, daysSinceTouch, suggestion: followUpSuggestion(o) });
+    if (o.applicationStatus && DEAD.includes(o.applicationStatus)) {
+      due.push({ ...o, kind: "propose_close", daysSinceTouch, suggestion: closeSuggestion(o) });
+    } else if (o.status === "draft") {
+      if (o.lastTouchAt > cutoff(draftDays)) continue;
+      const waiting = !!o.applicationStatus && PRE_SUBMIT.includes(o.applicationStatus);
+      due.push({ ...o, kind: "send_or_close", daysSinceTouch, suggestion: draftSuggestion(o, daysSinceTouch),
+        ...(waiting ? { waitingOn: "submit" as const } : {}) });
+    } else {
+      if (o.lastTouchAt > cutoff(days)) continue;
+      if (o.followUps >= max) { if (!opts.readOnly) updateOutreach(o.id, { status: "no_reply" }); continue; }
+      due.push({ ...o, kind: "follow_up", daysSinceTouch, suggestion: followUpSuggestion(o) });
+    }
   }
-  return due;
+  return due.sort((a, b) => KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind)); // stable: oldest first within a kind
+}
+
+function draftSuggestion(o: OutreachRow, age: number): string {
+  const what = `The draft to ${o.person} at ${o.company} has waited ${age} day${age === 1 ? "" : "s"} unsent`;
+  if (o.applicationStatus && PRE_SUBMIT.includes(o.applicationStatus)) {
+    return `${what}. Hold it: the application is ${o.applicationStatus}, not submitted yet. Send it once the application goes in, or close the draft.`;
+  }
+  if (o.applicationStatus && POST_SUBMIT.includes(o.applicationStatus)) {
+    return `${what}, and the application is ${o.applicationStatus}: send now. Re-read it first so any timing ("just applied") is still true, or close it.`;
+  }
+  return `${what}. Send it now or close it; an unsent note does no work.`;
+}
+
+function closeSuggestion(o: OutreachRow): string {
+  const what = o.status === "draft" ? `the unsent draft to ${o.person}` : `outreach to ${o.person}`;
+  return `The ${o.company} application was ${o.applicationStatus}. Close ${what}, or keep it open on purpose if the relationship is worth more than this role.`;
 }
 
 function followUpSuggestion(o: Outreach): string {

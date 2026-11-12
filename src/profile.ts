@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { ensureHome, paths } from "./paths.js";
-import type { Education, Profile, Resume } from "./types.js";
+import type { Education, Profile, Resume, ResumeTrack } from "./types.js";
 
 function readJson<T>(file: string): T | undefined {
   if (!existsSync(file)) return undefined;
@@ -29,18 +29,41 @@ function normalizeTargets(t: Record<string, any>): Record<string, any> {
   return out;
 }
 
-/** Shallow merge, except targets / eeo / savedAnswers which merge one level deeper. Arrays are replaced; education is validated first. */
+/**
+ * Shallow merge, except targets / eeo / savedAnswers which merge one level deeper. Arrays are replaced; education is
+ * validated first. resumes is replaced as a whole map; defaultResume must name one of its tracks.
+ */
 export function saveProfile(patch: Partial<Profile>): Profile {
   const cur = loadProfile() ?? ({ firstName: "", lastName: "", email: "" } as Profile);
   const next: Record<string, any> = { ...cur };
   for (const [k, v] of Object.entries(patch)) {
     if (v === undefined) continue;
     if (k === "education") { next[k] = normalizeEducation(v); continue; }
+    if (k === "resumes") { next[k] = normalizeResumes(v); continue; }
     const merge = k === "targets" || k === "eeo" || k === "savedAnswers";
     next[k] = merge && v && typeof v === "object" ? { ...(next[k] ?? {}), ...(k === "targets" ? normalizeTargets(v) : v) } : v;
   }
+  if (next.defaultResume != null && !next.resumes?.[next.defaultResume]) {
+    throw new Error(`defaultResume "${next.defaultResume}" must name a track in resumes (${Object.keys(next.resumes ?? {}).join(", ") || "none set"})`);
+  }
   writeJson(paths.profile, next);
   return next as Profile;
+}
+
+/** {track: {pdf, useFor}} with trimmed names and keywords; every pdf must be a .pdf path (the user's own resume). */
+export function normalizeResumes(input: unknown): Record<string, ResumeTrack> {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("resumes must be an object: {track: {pdf, useFor}}");
+  const out: Record<string, ResumeTrack> = {};
+  for (const [rawName, raw] of Object.entries(input)) {
+    const name = rawName.trim();
+    const t = obj(raw);
+    const pdf = optStr(t.pdf)?.trim();
+    if (!name) throw new Error("resumes: a track needs a name");
+    if (!pdf || !pdf.toLowerCase().endsWith(".pdf")) throw new Error(`resumes.${name}.pdf must be a path to a .pdf file`);
+    const useFor = (typeof t.useFor === "string" ? splitCommas(t.useFor) : strList(t.useFor).map(x => x.trim())).filter(Boolean);
+    out[name] = { pdf, ...(useFor.length && { useFor }) };
+  }
+  return out;
 }
 
 const year = (v: unknown, where: string): number | undefined => {

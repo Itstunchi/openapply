@@ -167,6 +167,17 @@ const CLICHES: Array<[RegExp, string]> = [
   [/\balign(s|ed)? with your (mission|values)\b/i, "align with your mission"],
 ];
 
+/**
+ * Whether the text names the company. Lever has no display name, so its company is the board slug title-cased
+ * ("Initrodesystems 2"): drop the board counter and also accept the short form a person would write ("Initrode"),
+ * a word of five or more letters that starts the slug-glued name.
+ */
+export function mentions(text: string, company: string): boolean {
+  const name = company.toLowerCase().replace(/,?\s*(inc|llc|ltd|corp)\.?$/i, "").replace(/\s+\d+$/, "");
+  const lower = text.toLowerCase();
+  return lower.includes(name) || (lower.match(/[a-z0-9]+/g) ?? []).some(word => word.length >= 5 && name.split(" ")[0].startsWith(word));
+}
+
 /** Style warnings for AI-sounding prose. `company` enables the "could be sent to anyone" check. */
 export function voiceCheck(text: string, company?: string): string[] {
   const w: string[] = [];
@@ -185,7 +196,7 @@ export function voiceCheck(text: string, company?: string): string[] {
   const triples = text.match(/\b[\w-]+, [\w-]+,? and [\w-]+\b/g)?.length ?? 0;
   if (triples >= 3) w.push(`Voice: ${triples} three-item lists; real writing rarely lists in threes this often`);
 
-  if (company && text.split(/\s+/).length > 60 && !text.toLowerCase().includes(company.toLowerCase().replace(/,?\s*(inc|llc|ltd|corp)\.?$/i, ""))) {
+  if (company && text.split(/\s+/).length > 60 && !mentions(text, company)) {
     w.push(`Voice: never mentions ${company}; it could be sent to any company`);
   }
   return w;

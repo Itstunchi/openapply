@@ -8,6 +8,7 @@ import { paths } from "../paths.js";
 import { loadProfile, loadResume, saveProfile } from "../profile.js";
 import { exclusive } from "../lock.js";
 import { assertNotDuplicate } from "../prior.js";
+import { assertOwnResume, pickResume } from "../resume-track.js";
 import { alignPackInner, loadPack, packTodos, seedTodos } from "../tailor.js";
 import { currentFill, saveFill, voidFill } from "../track.js";
 import type { FillResult, FormField, FormInspection, Job, SubmitResult } from "../types.js";
@@ -19,7 +20,7 @@ import { greenhouse } from "./adapters/greenhouse.js";
 import { lever } from "./adapters/lever.js";
 import { closeBrowser, closePage, fullPageShot, openPage, pageFor } from "./browser.js";
 import { detectCaptcha } from "./captcha.js";
-import { adapterFor, refineForPage, type AdapterName } from "./detect.js";
+import { adapterFor, isWorkday, refineForPage, type AdapterName } from "./detect.js";
 import { suggest, type MapContext } from "./fieldmap.js";
 
 export { closeBrowser };
@@ -51,6 +52,14 @@ function jobOrThrow(jobId: string): Job {
   return job;
 }
 
+/** Workday forms sit behind a per-employer Workday account and a multi-page wizard: OpenApply does not drive them. */
+function assertFormSupported(jobId: string): void {
+  const job = db.getJob(jobId);
+  if (job && (job.ats === "workday" || isWorkday(job.applyUrl || job.url))) {
+    throw new Error(`OpenApply does not fill Workday forms. Open ${job.applyUrl || job.url} and apply in your own browser, then record it with update_application (status submitted) or log_applied_offsite.`);
+  }
+}
+
 async function open(job: Job): Promise<{ page: Page; adapter: Adapter }> {
   let name = adapterFor(job.applyUrl || job.url);
   const page = await pageFor(job.id, ADAPTERS[name].applyUrl(job));
@@ -59,17 +68,21 @@ async function open(job: Job): Promise<{ page: Page; adapter: Adapter }> {
   return { page, adapter: ADAPTERS[name] };
 }
 
-/** Profile, resume, pack and answers in one place. Resume PDF falls back to a master PDF on the profile. */
+/**
+ * Profile, resume, pack and answers in one place. Without a usable pack PDF the resume is the user's own base PDF
+ * for this role (pickResume: its resume track, else profile.resumePdf).
+ */
 function context(jobId: string, answers: Record<string, string> = {}): MapContext {
   const profile = loadProfile();
   const pack = loadPack(jobId);
-  const master = (profile as { resumePdf?: string } | undefined)?.resumePdf;
-  const resume = [pack?.resumePdf, master].find(p => p && existsSync(p));
+  const job = db.getJob(jobId);
+  const base = job && pickResume(profile, job)?.pdf;
+  const resume = [pack?.resumePdf, base].find(p => p && existsSync(p));
   const cover = pack?.coverLetterPdf && existsSync(pack.coverLetterPdf) ? pack.coverLetterPdf : undefined;
   return {
     profile, resume: loadResume() ?? pack?.resume,
     answers: { ...(pack?.answers ?? {}), ...answers },
-    files: { resume, cover }, coverLetter: pack?.coverLetter, job: db.getJob(jobId),
+    files: { resume, cover }, coverLetter: pack?.coverLetter, job,
   };
 }
 
@@ -99,6 +112,7 @@ export function inspectForm(jobId: string): Promise<FormInspection> {
 
 async function inspectInner(jobId: string): Promise<FormInspection> {
   const job = jobOrThrow(jobId);
+  assertFormSupported(jobId);
   if (tickets.has(jobId)) voidApproval(jobId); // re-opening the form wipes what was filled
   const { page, adapter } = await open(job);
   const fields = withSuggestions(await adapter.discover(page), context(jobId));
@@ -118,7 +132,9 @@ export function fillForm(jobId: string, answers: Record<string, string> = {}, re
   // Take the lock first so a racing submit queues behind this fill. Required form questions nobody answered
   // become TODOs, so the gate in fillInner refuses instead of leaving them blank.
   return exclusive(jobId, async () => {
+    assertFormSupported(jobId); // before the pack or a browser is touched
     assertNotDuplicate(jobId, force); // the same role already went in under another job id: before the pack is touched
+    assertOwnResume(jobId); // before the form or the pack is touched
     await alignPackInner(jobId, answers);
     return fillInner(jobId, answers, remember);
   });
@@ -129,7 +145,9 @@ async function fillInner(jobId: string, answers: Record<string, string>, remembe
   if (db.getApplication(jobId)?.status === "submitted") throw new Error(`${jobId} is already submitted.`);
   const ctx = context(jobId, answers);
   // Every fill path (dashboard run, MCP tool) refuses here, before the form is touched.
-  const todos = packTodos({ answers: ctx.answers, coverLetter: ctx.coverLetter });
+  // A drafted answer the user has not reviewed is unfinished, unless this fill passes its own answer for it.
+  const drafted = Object.fromEntries(Object.entries(loadPack(jobId)?.drafted ?? {}).filter(([q]) => !Object.hasOwn(answers, q)));
+  const todos = packTodos({ answers: ctx.answers, coverLetter: ctx.coverLetter, drafted });
   if (todos.length) throw new Error(`Cannot fill ${jobId}: unfinished answers (TODO or blank): ${todos.join(", ")}. Finish them first.`);
   voidApproval(jobId);
   const { page, adapter } = await open(job);
@@ -185,21 +203,25 @@ async function fillInner(jobId: string, answers: Record<string, string>, remembe
   return { jobId, filled, skipped, blanks, failed, screenshot: shot, confirmationCode, captchaDetected: captcha.interactive };
 }
 
-type Outcome = "submitted" | "captcha" | "timeout";
+type Outcome = { kind: "submitted" | "captcha" | "timeout" } | { kind: "rejected"; why: string };
 
 async function waitForOutcome(page: Page, adapter: Adapter, formUrl: string, timeoutMs: number): Promise<Outcome> {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end && !page.isClosed()) {
     await page.waitForTimeout(500);
-    if (await adapter.confirmSubmitted(page).catch(() => false)) return "submitted";
-    const moved = page.url().split("#")[0] !== formUrl.split("#")[0];
-    const thanks = await thankYouVisible(page);
-    const formGone = !(await page.locator("form").filter({ visible: true }).count().catch(() => 1));
-    if (thanks && (moved || formGone)) return "submitted";
-    if (moved && /thank|confirm|success|submitted/i.test(page.url())) return "submitted";
-    if ((await detectCaptcha(page).catch(() => ({ interactive: false }))).interactive) return "captcha";
+    if (await adapter.confirmSubmitted(page).catch(() => false)) return { kind: "submitted" };
+    const why = await adapter.submitRejected?.(page).catch(() => null);
+    if (why) return { kind: "rejected", why };
+    if (!adapter.strictSuccess) {
+      const moved = page.url().split("#")[0] !== formUrl.split("#")[0];
+      const thanks = await thankYouVisible(page);
+      const formGone = !(await page.locator("form").filter({ visible: true }).count().catch(() => 1));
+      if (thanks && (moved || formGone)) return { kind: "submitted" };
+      if (moved && /thank|confirm|success|submitted/i.test(page.url())) return { kind: "submitted" };
+    }
+    if ((await detectCaptcha(page).catch(() => ({ interactive: false }))).interactive) return { kind: "captcha" };
   }
-  return "timeout";
+  return { kind: "timeout" };
 }
 
 async function visibleErrors(page: Page): Promise<string[]> {
@@ -240,16 +262,20 @@ async function submitInner(jobId: string, confirmationCode?: string): Promise<Su
   }
 
   tickets.delete(jobId); // single use, whatever happens next
-  const finish = async (outcome: SubmitResult["outcome"], detail: string): Promise<SubmitResult> => {
+  const job = jobOrThrow(jobId);
+  const elsewhere = { applyUrl: adapter.applyUrl(job), resume: context(jobId).files.resume };
+  const finish = async (outcome: SubmitResult["outcome"], detail: string, extra: Partial<SubmitResult> = {}): Promise<SubmitResult> => {
     const shot = await screenshot(page, jobId, `-${outcome}`);
     db.setApplication(jobId, outcome === "submitted"
       ? { status: "submitted", submittedAt: new Date().toISOString(), confirmationCode: undefined }
       : { status: "needs_human", confirmationCode: undefined });
-    db.addEvent(jobId, outcome, JSON.stringify({ summary: detail, screenshot: shot ? basename(shot) : undefined }));
+    db.addEvent(jobId, outcome, JSON.stringify({ summary: detail, screenshot: shot ? basename(shot) : undefined, ...extra }));
     // The confirmation is on the screenshot; the tab has nothing left to do. Anything else stays open for the user.
     if (outcome === "submitted") { used.delete(jobId); await closePage(jobId); }
-    return { jobId, outcome, detail, screenshot: shot };
+    return { jobId, outcome, detail, screenshot: shot, ...extra };
   };
+  /** Lever's invisible hCaptcha fails in the automated profile and passes in the user's own browser. */
+  const inOwnBrowser = `Finish in your normal browser: open ${elsewhere.applyUrl}, attach ${elsewhere.resume ?? "your resume PDF"}, submit, and record it with update_application (status submitted) once the page reads "Application submitted!".`;
 
   const before = await detectCaptcha(page);
   if (before.interactive) {
@@ -262,9 +288,14 @@ async function submitInner(jobId: string, confirmationCode?: string): Promise<Su
     return finish("failed", `Could not click submit: ${(e as Error).message.split("\n")[0]}. The browser is left open.`);
   }
   const outcome = await waitForOutcome(page, adapter, formUrl, 20_000);
-  if (outcome === "submitted") return finish("submitted", `Submitted via ${adapter.name}; confirmation seen at ${page.url()}`);
-  if (outcome === "captcha") {
-    return finish("needs_human", "A CAPTCHA challenge appeared after clicking submit. The browser is left open for the user to complete it.");
+  if (outcome.kind === "submitted") return finish("submitted", `Submitted via ${adapter.name}; confirmation seen at ${page.url()}`);
+  if (outcome.kind === "rejected") {
+    return finish("verification_failed", `NOT submitted: ${outcome.why}. Clearing a CAPTCHA in the OpenApply window does not help here. ${inOwnBrowser}`, elsewhere);
+  }
+  if (outcome.kind === "captcha") {
+    return adapter.name === "lever"
+      ? finish("needs_human", `A CAPTCHA challenge appeared after clicking submit; Lever usually rejects this window even after it is cleared. ${inOwnBrowser}`, elsewhere)
+      : finish("needs_human", "A CAPTCHA challenge appeared after clicking submit. The browser is left open for the user to complete it.");
   }
   const errs = await visibleErrors(page);
   return finish("failed", errs.length

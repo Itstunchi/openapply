@@ -25,7 +25,7 @@ export async function getJson<T>(
         if (ra > 0) wait = Math.min(ra * 1000, 10_000);
         lastErr = new Error(`HTTP ${res.status} ${url}`);
       } else if (!res.ok) {
-        throw new HttpError(`HTTP ${res.status} ${url}`);
+        throw new HttpError(`HTTP ${res.status} ${url}`, res.status);
       } else {
         return (await res.json()) as T;
       }
@@ -39,7 +39,9 @@ export async function getJson<T>(
 }
 
 /** A non-retryable HTTP failure (4xx other than 404/429). */
-class HttpError extends Error {}
+export class HttpError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
 
 /** The array a board API must return; anything else is a broken response, not an empty board. */
 export function expectArray<T = any>(v: unknown): T[] {

@@ -52,10 +52,22 @@ test("lists the full toolset and instructions", async () => {
   const { tools } = await client.listTools();
   const names = tools.map(t => t.name);
   for (const t of ["get_started", "search_jobs", "list_matches", "save_application_pack", "fill_application",
-    "submit_application", "company_brief", "log_outreach", "due_follow_ups"]) assert.ok(names.includes(t), t);
+    "submit_application", "company_brief", "log_outreach", "due_follow_ups", "apply_outcomes", "log_applied_offsite", "strategy_scoreboard"]) assert.ok(names.includes(t), t);
+  const score = tools.find(t => t.name === "strategy_scoreboard")!;
+  assert.equal(score.annotations?.readOnlyHint, true);
+  assert.match(score.description!, /never artifacts made/);
+  assert.ok(client.getInstructions()?.includes("apply_outcomes"));
+  const outcomes = tools.find(t => t.name === "apply_outcomes")!;
+  assert.notEqual(outcomes.annotations?.readOnlyHint, true);
+  assert.match(outcomes.description!, /never invent outcomes/);
   assert.ok(client.getInstructions()?.includes("explicit yes"));
   const submit = tools.find(t => t.name === "submit_application")!;
   assert.equal(submit.annotations?.destructiveHint, true);
+  const due = tools.find(t => t.name === "due_follow_ups")!;
+  for (const k of ["send_or_close", "propose_close", "follow_up", "waitingOn", "never close it without their yes"]) {
+    assert.ok(due.description!.includes(k), `due_follow_ups description names ${k}`);
+  }
+  assert.ok((due.inputSchema.properties as Record<string, unknown>).draft_days, "draft_days is a tool input");
 });
 
 test("setup -> search -> brief -> pack -> track", async () => {
@@ -103,4 +115,63 @@ test("fill_application refuses a pack with TODO answers before any browser opens
   const blank: any = await client.callTool({ name: "fill_application", arguments: { job_id: JOB, answers: { "Why Acme?": " " } } });
   assert.equal(blank.isError, true);
   assert.equal((await call("pipeline_summary")).counts.drafted, 1);
+});
+
+test("log_applied_offsite records a submitted row; apply_outcomes moves it; pipeline_summary carries ageOut", async () => {
+  const logged = await call("log_applied_offsite", { company: "Initech", title: "Solutions Engineer", date: "2026-09-01" });
+  assert.equal(logged.created, 1);
+  const again = await call("log_applied_offsite", { company: "Initech", title: "Solutions Engineer", date: "2026-09-01" });
+  assert.equal(again.unchanged, 1, "history guard: a second log changes nothing");
+  const p = await call("pipeline_summary");
+  assert.ok(Array.isArray(p.ageOut));
+  assert.ok(p.ageOut.some((r: any) => r.company === "Initech" && r.propose === "ghosted"));
+  const r = await call("apply_outcomes", { items: [{ company: "Initech", kind: "rejected", date: "2026-10-30", source_id: "mcp-1" }] });
+  assert.equal(r.applied.length, 1);
+  assert.equal(r.applied[0].to, "rejected");
+  const replay = await call("apply_outcomes", { items: [{ company: "Initech", kind: "rejected", date: "2026-10-30", source_id: "mcp-1" }] });
+  assert.equal(replay.applied.length, 0);
+  assert.equal((await call("pipeline_summary")).counts.rejected, 1);
+});
+
+test("due_follow_ups passes draft_days through; update_outreach refuses a follow-up on an unsent draft", async () => {
+  const d = await call("draft_outreach", { company: "Acme", person: "Dee Draft", channel: "email", message: "hi", job_id: JOB });
+  assert.ok(!(await call("due_follow_ups")).some((r: any) => r.id === d.id), "a fresh draft is not due at the default 2 days");
+  const due = (await call("due_follow_ups", { draft_days: 0 })).find((r: any) => r.id === d.id);
+  assert.equal(due?.kind, "send_or_close");
+  const r: any = await client.callTool({ name: "update_outreach", arguments: { id: d.id, followed_up: true } });
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /unsent draft/);
+  assert.equal((await call("list_outreach", { company: "Acme" })).find((x: any) => x.id === d.id).followUps, 0);
+});
+
+test("update_outreach message edits a draft (voice notes back) and refuses a sent row", async () => {
+  const d = await call("draft_outreach", { company: "Acme", person: "Ed Draft", channel: "email", message: "v1", job_id: JOB });
+  const e = await call("update_outreach", { id: d.id, message: "We are a dynamic team, v2" });
+  assert.equal(e.message, "We are a dynamic team, v2");
+  assert.equal(e.status, "draft");
+  assert.ok(e.warnings.some((w: string) => /dynamic/.test(w)), "voice check reruns");
+  assert.equal((await call("list_outreach", { company: "Acme" })).find((x: any) => x.id === d.id).message, "We are a dynamic team, v2");
+  await call("update_outreach", { id: d.id, status: "sent" });
+  const r: any = await client.callTool({ name: "update_outreach", arguments: { id: d.id, message: "v3" } });
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /already sent/);
+  assert.equal((await call("list_outreach", { company: "Acme" })).find((x: any) => x.id === d.id).message, "We are a dynamic team, v2");
+});
+
+test("strategy_scoreboard returns the scoreboard JSON and never writes strategy.json", async () => {
+  const s = await call("strategy_scoreboard");
+  assert.deepEqual(s.week.targets, { warmAsks: 4, applications: 5 });
+  assert.deepEqual(s.companies, [], "no strategy.json: the generic defaults name no companies");
+  assert.ok(["hold", "widen"].includes(s.gate.verdict));
+  assert.ok(Array.isArray(s.personFlags) && Array.isArray(s.followUpsDue));
+  assert.equal(existsSync(join(home, "strategy.json")), false, "a read-only tool leaves no file behind");
+});
+
+test("sync_jobs stands down while the dashboard's auto-sync runs", async () => {
+  db.kvSetJson("autosync:running", { startedAt: new Date().toISOString(), pid: 1 });
+  try {
+    const r = await call("sync_jobs");
+    assert.equal(r.started, false);
+    assert.equal(r.running, true);
+  } finally { db.kvSetJson("autosync:running", null); db.closeDb(); }
 });

@@ -99,3 +99,18 @@ export function importHistory(records: HistoryRecord[]): HistoryReport {
   }
   return report;
 }
+
+/**
+ * One application the user sent outside OpenApply (LinkedIn Easy Apply, a company site). Its URL is usually not the
+ * board posting the index holds, so a URL that matches nothing falls back to the same company and title before a
+ * placeholder is made. The date must carry its year: Date.parse reads "Oct 30" as 2001.
+ */
+export function logAppliedOffsite(r: { company: string; title: string; url?: string; date: string }): HistoryReport {
+  if (typeof r.date !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(r.date.trim())) throw new Error("date must start YYYY-MM-DD, like 2026-11-02");
+  const rec: HistoryRecord = { company: r.company, title: r.title, url: r.url, appliedAt: r.date.trim(), status: "submitted" };
+  if (rec.url?.trim()) {
+    const { byUrl, jobs } = candidates([rec]);
+    if (!byUrl.has(urlOf(rec.url)) && jobs.some(j => sameCompany(j.company, rec.company) && sameTitle(j.title, rec.title))) rec.url = undefined;
+  }
+  return importHistory([rec]);
+}

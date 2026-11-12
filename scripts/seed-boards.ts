@@ -121,6 +121,7 @@ const URL_RE: [RegExp, A][] = [
 function addLine(line: string) {
   line = line.trim();
   if (!line || line.startsWith("#")) return;
+  if (/myworkdayjobs\.com/i.test(line)) return; // Workday tenants: scripts/workday-probe.ts
   for (const [re, a] of URL_RE) { const m = re.exec(line); if (m) { addSlugEverywhere(m[1], a); return; } }
   const m = /^(greenhouse|lever|ashby|workable|recruitee|smartrecruiters):(.+)$/.exec(line);
   if (m) { addSlugEverywhere(m[2].trim(), m[1] as A); return; }
@@ -308,6 +309,8 @@ function build() {
     totalBoards += list.length;
     totalJobs += list.reduce((s, x) => s + x.jobs, 0);
   }
+  // Workday boards come from scripts/workday-probe.ts, not this cache: carry them over untouched
+  try { const prev = JSON.parse(readFileSync(OUT_PATH, "utf8")); if (Array.isArray(prev.workday)) out.workday = prev.workday; } catch { /* first build */ }
   const res = { _generated: new Date().toISOString(), _counts: { ...counts, total: totalBoards, jobs: totalJobs }, _excluded: [...EXCLUDE], ...out };
   mkdirSync(dirname(OUT_PATH), { recursive: true });
   writeFileSync(OUT_PATH, JSON.stringify(res));

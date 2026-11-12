@@ -1,7 +1,7 @@
 /** Shared contracts. Every module imports from here; change with care. */
 
 export type Ats =
-  | "greenhouse" | "lever" | "ashby" | "workable" | "smartrecruiters" | "recruitee"
+  | "greenhouse" | "lever" | "ashby" | "workable" | "smartrecruiters" | "recruitee" | "workday"
   /** Aggregated feeds: the apply URL usually points elsewhere. */
   | "remoteok" | "remotive" | "arbeitnow" | "hn" | "himalayas" | "jobicy" | "other";
 
@@ -106,11 +106,25 @@ export interface Profile {
   education?: Education[];
   /** Path to a ready-made resume PDF, used when a job has no tailored pack. */
   resumePdf?: string;
+  /**
+   * Named base resumes ("product", "crypto"), each the user's own PDF. A job whose title, company or description
+   * names one of a track's useFor keywords (whole words) is drafted with that PDF; see resume-track.ts.
+   */
+  resumes?: Record<string, ResumeTrack>;
+  /** The track (a key of resumes) used when no keyword matches. Without it, resumePdf is the fallback. */
+  defaultResume?: string;
   /** Things the user wrote themselves (emails, posts, past answers). Tailoring mirrors this voice. */
   voiceSamples?: string[];
   /** Personal "why" material: what they care about, proud-of projects outside work. Never invented. */
   story?: string;
+  /** True things the user has done that are not on the resume (one per line). Why-us drafts may cite them. */
+  proofPoints?: string[];
+  /** Figures or phrases the user's own records do not back (an audit dropped them): why-us drafts must never use them. */
+  avoidClaims?: string[];
 }
+
+/** One base resume: the user's own finished PDF and the job keywords that pick it. */
+export interface ResumeTrack { pdf: string; useFor?: string[] }
 
 /** Structured resume. The master copy is the source of truth for the truth guard. */
 export interface Resume {
@@ -143,6 +157,20 @@ export interface ApplicationPack {
   updatedAt?: string;
   /** Drafted from the dashboard with the base resume: a tailored resume cut may still be worth making. */
   needsTailoredCut?: boolean;
+  /**
+   * Answers OpenApply drafted (why-us) that the user has not reviewed yet, by question. Each counts as unfinished
+   * until the user edits it or keeps it; a no-honest-link draft can only be edited.
+   */
+  drafted?: Record<string, DraftedAnswer>;
+}
+
+/** A drafted answer awaiting the user's review. */
+export interface DraftedAnswer {
+  at: string;
+  /** No honest link between the company and the user's work was found: the text is a short stub to rewrite. */
+  noLink?: boolean;
+  /** One line: the company fact and the user's proof the draft ties together. */
+  link?: string;
 }
 
 export type ApplicationStatus =
@@ -221,9 +249,13 @@ export type StoredFill = Pick<FillResult, "filled" | "blanks" | "failed"> & {
 
 export interface SubmitResult {
   jobId: string;
-  outcome: "submitted" | "needs_human" | "failed";
+  /** verification_failed: the ATS refused the submission (Lever's verification banner); finish in the user's own browser. */
+  outcome: "submitted" | "needs_human" | "failed" | "verification_failed";
   detail: string;
   screenshot?: string;
+  /** With verification_failed (and a Lever CAPTCHA): the form to open in the user's own browser and the resume to attach. */
+  applyUrl?: string;
+  resume?: string;
 }
 
 export interface MatchResult {

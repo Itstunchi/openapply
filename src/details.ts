@@ -9,6 +9,7 @@ import { getJson, NotFoundError, str } from "./sources/http.js";
 import { leverText } from "./sources/lever.js";
 import { recruiteeText } from "./sources/recruitee.js";
 import { workableText } from "./sources/workable.js";
+import { workdayPostingText } from "./sources/workday.js";
 import { escapedHtmlToText, htmlToText } from "./text.js";
 import type { Job } from "./types.js";
 
@@ -89,6 +90,8 @@ export async function fetchFullDescription(job: Job): Promise<string | undefined
           return body ? `${str(sections[k]?.title)}\n${body}`.trim() : "";
         }).filter(Boolean).join("\n\n") || undefined;
     }
+    case "workday":
+      return workdayPostingText(slug, id, job.url);
     default:
       return undefined;
   }

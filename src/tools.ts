@@ -7,12 +7,15 @@ import { listMatches } from "./match.js";
 import { tailoringBrief, savePack, loadPack } from "./tailor.js";
 import { inspectForm, fillForm, submitForm, closeBrowser } from "./apply/engine.js";
 import { saveJob, updateStatus, pipeline } from "./track.js";
-import { HISTORY_STATUSES, importHistory } from "./history.js";
+import { HISTORY_STATUSES, importHistory, logAppliedOffsite } from "./history.js";
 import { appliedRows, priorFields } from "./prior.js";
+import { OUTCOME_KINDS, ageOutProposals, applyOutcomes } from "./outcomes.js";
 import { sync } from "./sync.js";
+import { autoSyncRunning } from "./autosync.js";
 import { discoverCompany, addUserBoards } from "./discover.js";
 import { logOutreach, draftOutreach, updateOutreach, listOutreach, dueFollowUps, outreachBrief } from "./outreach.js";
 import { getJobFull } from "./details.js";
+import { strategyScoreboard } from "./scoreboard.js";
 import { hiringSignals, companyBrief } from "./intel.js";
 import type { Job } from "./types.js";
 
@@ -23,11 +26,12 @@ What works (from startup recruiters): a focused list beats volume; a person read
 Typical flow:
 1. get_started. If there is no resume, ask the user for a file path and call import_resume, review the parsed result, fix it with save_resume. Fill gaps with update_profile: targets (pick 2 of role, stage, geography, industry to be strict on), work authorization, salary, a few voiceSamples the user wrote themselves, and their story.
 2. sync_jobs once a day, then list_matches or search_jobs. Help the user pick a short list.
-3. For each pick: company_brief (signals, why now, proof-of-work ideas), then get_tailoring_brief. Write the tailored resume JSON, cover letter and answers in the user's voice, then save_application_pack. Fix truth-guard warnings (never invent employers, titles, dates, numbers or skills) and rewrite anything flagged "Voice:". For "why us" questions, ask the user for their real reason.
+3. For each pick: company_brief (signals, why now, proof-of-work ideas), then get_tailoring_brief. Write the tailored resume JSON, cover letter and answers in the user's voice, then save_application_pack. Fix truth-guard warnings (never invent employers, titles, dates, numbers or skills) and rewrite anything flagged "Voice:". For "why us" questions, call draft_why_us: it ties one fact about the company to one thing the user has really done, saves it as a draft the user must review, and says when there is no honest link.
 4. inspect_application, answer missing required questions (ask the user for anything personal), then fill_application.
 5. SHOW THE USER the preview (filled values, warnings, screenshot path) and ask for an explicit yes. Only then call submit_application with the confirmation code. Never submit without the user's yes. On a CAPTCHA or login wall, stop: the user finishes in the open browser window, then call update_application.
 6. Outreach: get_outreach_brief, then save the short message with draft_outreach so it waits in the dashboard (Outreach, "Ready to send") for the user to copy, send themselves and mark sent. Use log_outreach only for touches the user already made, and check due_follow_ups each session.
-7. Track replies and interviews with update_application and log_event. open_dashboard gives the user a local review page.`;
+7. Track replies and interviews with update_application and log_event. open_dashboard gives the user a local review page.
+   After reading mail, pass the rejections, interviews and acknowledgements it shows to apply_outcomes (never invent one), and record applications sent outside OpenApply (LinkedIn Easy Apply) with log_applied_offsite.`;
 
 const json = (v: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(v, null, 2) }] });
 const fail = (e: unknown) => ({ content: [{ type: "text" as const, text: `Error: ${e instanceof Error ? e.message : String(e)}` }], isError: true });
@@ -99,10 +103,11 @@ export function registerTools(server: McpServer): void {
   // ---- jobs ----
   server.registerTool("sync_jobs", {
     title: "Sync job index",
-    description: "Refresh the local index from every known company board (Greenhouse, Lever, Ashby, Workable, SmartRecruiters, Recruitee) plus free remote-job feeds and HN Who's Hiring. Takes one to a few minutes.",
+    description: "Refresh the local index from every known company board (Greenhouse, Lever, Ashby, Workable, SmartRecruiters, Recruitee, Workday) plus free remote-job feeds and HN Who's Hiring. Takes one to a few minutes.",
     inputSchema: { feeds: z.boolean().optional().describe("Include aggregated feeds (default true)") },
     annotations: { openWorldHint: true },
   }, wrap(async ({ feeds }) => {
+    if (autoSyncRunning()) return { started: false, running: true, note: "The dashboard's daily auto-sync is running now; roles land in the index as each board finishes." };
     const r = await sync({ feeds: feeds ?? true });
     return { ...r, notFound: r.notFound.length, stats: db.jobStats() };
   }));
@@ -156,7 +161,7 @@ export function registerTools(server: McpServer): void {
 
   server.registerTool("discover_company", {
     title: "Discover company board",
-    description: "Find a company's job board on any supported ATS by name, add it to the index, and sync it now.",
+    description: "Find a company's job board on any supported ATS by name, add it to the index, and sync it now. For a Workday employer pass its career-site URL (https://<tenant>.wd<N>.myworkdayjobs.com/<site>) instead of the name.",
     inputSchema: { name: z.string() }, annotations: { openWorldHint: true },
   }, wrap(async ({ name }) => {
     const hits = await discoverCompany(name);
@@ -188,6 +193,27 @@ export function registerTools(server: McpServer): void {
     },
   }, wrap(async ({ job_id, resume, cover_letter, answers, resume_pdf }) => savePack(job_id, { resume, coverLetter: cover_letter, answers, resumePdf: resume_pdf })));
 
+  server.registerTool("draft_why_us", {
+    title: "Draft a why-us answer",
+    description: "Draft answers to \"Why do you want to work at X?\" / \"What interests you in X?\" for a job's pack. " +
+      "With job_id only: returns the pack's why-us questions (state todo, drafted or written), companyFacts (the posting, why-now signals), " +
+      "evidence (the user's real resume bullets, projects and proof points, with ids), the avoid list (claims the user's records do not back), examples of answers they already sent, and the rules. " +
+      "With question and answer: checks and saves that answer as a DRAFT for the user's review (the dashboard shows it as \"Drafted, review\"; fill stays locked until they edit or keep it) and returns the warnings for it. " +
+      "Set no_link when nothing honestly ties the company to the user's work: a short stub is saved that the user must rewrite. Never invent a reason; never submit anything.",
+    inputSchema: {
+      job_id: jobId,
+      question: z.string().optional().describe("Exact question text as it appears in the pack"),
+      answer: z.string().optional().describe("The drafted paragraph (60 to 110 words). Optional with no_link"),
+      no_link: z.boolean().optional().describe("No honest link between the company and the user's work: save a stub for the user to rewrite"),
+      link: z.string().optional().describe("One line: the company fact and the evidence id the draft ties together"),
+      replace: z.boolean().optional().describe("Overwrite an answer the user wrote themselves. Only when the user says so"),
+    },
+  }, wrap(async ({ job_id, question, answer, no_link, link, replace }) => {
+    const w = await import("./whyus.js");
+    if (question === undefined) return w.whyUsBrief(job_id);
+    return w.saveWhyUs(job_id, { question, answer, noLink: no_link, link, replace });
+  }));
+
   server.registerTool("get_application_pack", {
     title: "Get application pack", description: "The saved tailored pack for a job, with PDF paths and warnings.",
     inputSchema: { job_id: jobId }, annotations: RO,
@@ -214,7 +240,7 @@ export function registerTools(server: McpServer): void {
 
   server.registerTool("submit_application", {
     title: "Submit application",
-    description: "Submit the filled form. Requires the confirmation code from fill_application, which you may only pass after the user explicitly approved this exact application (or the user approved it in the dashboard). Stops with needs_human on a CAPTCHA or login wall; the user then finishes in the open browser.",
+    description: "Submit the filled form. Requires the confirmation code from fill_application, which you may only pass after the user explicitly approved this exact application (or the user approved it in the dashboard). Stops with needs_human on a CAPTCHA or login wall; the user then finishes in the open browser. Returns verification_failed when the employer's form refused the submission (Lever: 'There was an error verifying your application', resume dropped): nothing went in, and the user finishes in their own normal browser at applyUrl, attaching resume. On Lever only the /thanks page or 'Application submitted!' counts as submitted.",
     inputSchema: {
       job_id: jobId,
       confirmation_code: z.string().optional().describe("Code from fill_application, only after the user said yes"),
@@ -237,7 +263,7 @@ export function registerTools(server: McpServer): void {
 
   server.registerTool("update_application", {
     title: "Update application",
-    description: "Move an application to a new status (saved, drafted, filled, submitted, needs_human, interview, offer, rejected, withdrawn, ghosted) with an optional note. Use 'submitted' when the user finished an application themselves. Approval to submit is not a status you can set: it comes from the confirmation code the user agreed to, or from the user approving in the dashboard.",
+    description: "Move an application to a new status (saved, drafted, filled, submitted, needs_human, interview, offer, rejected, withdrawn, ghosted) with an optional note. Use 'submitted' when the user finished an application themselves. On a Lever job, say in the note that the user saw the /thanks page or 'Application submitted!'; without that a note records that no confirmation was seen. Approval to submit is not a status you can set: it comes from the confirmation code the user agreed to, or from the user approving in the dashboard.",
     inputSchema: {
       job_id: jobId,
       status: z.enum(["saved", "drafted", "filled", "submitted", "needs_human", "interview", "offer", "rejected", "withdrawn", "ghosted"]),
@@ -266,9 +292,39 @@ export function registerTools(server: McpServer): void {
     },
   }, wrap(({ records }) => importHistory(records as any)));
 
+  server.registerTool("log_applied_offsite", {
+    title: "Log application sent elsewhere",
+    description: "Record an application the user already sent outside OpenApply (LinkedIn Easy Apply, a company site). Goes through import_history, so it attaches to the matching job (the posting at that url, else the same company and title, since a LinkedIn url is not the board posting) or a closed placeholder, and never changes an application that already went in. Only for applications the user actually sent.",
+    inputSchema: {
+      company: z.string(), title: z.string(),
+      url: z.string().optional().describe("The posting URL, when known"),
+      date: z.string().describe("Date applied, YYYY-MM-DD with the year, e.g. 2026-11-02"),
+    },
+  }, wrap(({ company, title, url, date }) => logAppliedOffsite({ company, title, url, date })));
+
+  server.registerTool("apply_outcomes", {
+    title: "Apply outcomes from mail",
+    description: "Call after reading mail; never invent outcomes. Records what employers said: kind rejected, interview or ack (application received). Silence is not an outcome: pipeline_summary's ageOut proposes those. Each item matches one application by company (and title when given); several matches come back as ambiguous and nothing changes. Status only moves forward, never touches saved, drafted, filled or approved applications, and never changes an offer, rejected or withdrawn one. A rejection or ack dated before the application went in is skipped. An interview adds a dated event. A rejection returns proposals to close open outreach at that company (close them with update_outreach only if the user agrees). Each source_id applies once per application (one mail that names two roles can be sent as two items with the same source_id), so re-running the same mail is safe. Returns {applied, skipped, ambiguous, proposals}.",
+    inputSchema: {
+      items: z.array(z.object({
+        company: z.string(),
+        title: z.string().optional().describe("The role the mail names, when it names one"),
+        kind: z.enum(OUTCOME_KINDS as [string, ...string[]]),
+        date: z.string().describe("When the mail arrived, or the interview time, starting YYYY-MM-DD, e.g. 2026-11-06T10:00"),
+        source_id: z.string().describe("The mail's message id: the same id never applies twice to one application"),
+        snippet: z.string().optional().describe("The line from the mail that shows the outcome"),
+        date_source: z.string().optional().describe("Interview only: invite or invite-wall-time when date is the invitation's start, mail when it is the day the mail came"),
+        mail_date: z.string().optional().describe("Interview only: the day the mail came, when date is the invitation's start"),
+      })),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, wrap(({ items }) => applyOutcomes(items as any)));
+
   server.registerTool("pipeline_summary", {
-    title: "Pipeline summary", description: "Counts by status and recent activity.", annotations: RO,
-  }, wrap(() => { const p = pipeline(); return { counts: p.counts, recent: p.recent.slice(0, 20) }; }));
+    title: "Pipeline summary",
+    description: "Counts by status, recent activity, and ageOut: submitted applications with no answer for 45+ days, proposed as ghosted (move them with update_application only if the user agrees).",
+    annotations: RO,
+  }, wrap(() => { const p = pipeline(); return { counts: p.counts, recent: p.recent.slice(0, 20), ageOut: ageOutProposals() }; }));
 
   server.registerTool("log_event", {
     title: "Log event",
@@ -336,12 +392,14 @@ export function registerTools(server: McpServer): void {
 
   server.registerTool("update_outreach", {
     title: "Update outreach",
-    description: "Mark an outreach touch as sent (a draft the user just sent), replied, meeting, closed, or record that a follow-up was sent.",
+    description: "Mark an outreach touch as sent (a draft the user just sent), replied, meeting, closed, or record that a follow-up was sent. " +
+      "message rewrites the text of an unsent draft (status draft only; same rules as draft_outreach). The voice check runs again: rewrite anything in warnings flagged \"Voice:\" before the user sends it. " +
+      "A sent message is the record of what went out and is refused; log a follow-up instead.",
     inputSchema: {
       id: z.number(), status: z.enum(["sent", "replied", "meeting", "no_reply", "closed"]).optional(),
-      followed_up: z.boolean().optional(), notes: z.string().optional(),
+      followed_up: z.boolean().optional(), notes: z.string().optional(), message: z.string().optional(),
     },
-  }, wrap(({ id, status, followed_up, notes }) => updateOutreach(id, { status, followedUp: followed_up, notes })));
+  }, wrap(({ id, status, followed_up, notes, message }) => updateOutreach(id, { status, followedUp: followed_up, notes, message })));
 
   server.registerTool("list_outreach", {
     title: "List outreach", description: "Outreach history, optionally for one company or status.",
@@ -350,9 +408,23 @@ export function registerTools(server: McpServer): void {
 
   server.registerTool("due_follow_ups", {
     title: "Follow-ups due",
-    description: "Outreach with no reply for a week or more (up to 3 follow-ups each), with a suggestion for what new value to add in the nudge.",
-    inputSchema: { days: z.number().optional() }, annotations: RO,
-  }, wrap(({ days }) => dueFollowUps({ days })));
+    description: "Outreach that needs a decision, each row with a `kind` and a suggestion. " +
+      "kind send_or_close: a draft the user has not sent for draft_days (default 2) or more. It was never sent, so never write a follow-up for it or mark followed_up; ask the user to send it (then update_outreach status sent) or close it. " +
+      "If it has waitingOn \"submit\", hold it until the application is submitted. " +
+      "kind propose_close: the linked application was rejected or withdrawn. Propose closing it to the user; never close it without their yes. " +
+      "kind follow_up: a sent message with no reply for `days` (default 7) or more, up to 3 follow-ups each. Only these get a nudge, and the suggestion says what new value to add.",
+    inputSchema: { days: z.number().optional(), draft_days: z.number().optional() }, annotations: RO,
+  }, wrap(({ days, draft_days }) => dueFollowUps({ days, draftDays: draft_days })));
+
+  server.registerTool("strategy_scoreboard", {
+    title: "Strategy scoreboard",
+    description: "Read-only. The job-search strategy's scoreboard (strategy.json in the data dir; built-in defaults with a warning when there is none, and this tool never writes it): " +
+      "this week's warm asks sent (new people), applications sent, first conversations and rounds passed against the weekly targets (halved once if too few lead companies are in by the end of week 1); " +
+      "48-hour flags (submitted applications with no named person contacted within 48 hours, with hours elapsed and any ready draft not on HOLD); " +
+      "day-7 follow-ups due; the lead companies (applied, asked, person named, last touch, next action, the strategy's first move); live processes and the gate verdict; days to each milestone. " +
+      "It counts sends and conversations, never artifacts made. Use it for the weekly scoreboard and to pick the next send; it changes nothing.",
+    annotations: RO,
+  }, wrap(() => strategyScoreboard()));
 
   // ---- prompts ----
   server.registerPrompt("find_and_apply", {
