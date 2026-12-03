@@ -121,6 +121,12 @@ export interface Profile {
   proofPoints?: string[];
   /** Figures or phrases the user's own records do not back (an audit dropped them): why-us drafts must never use them. */
   avoidClaims?: string[];
+  certifications?: Array<{ name: string; issuer?: string; issuedAt?: string; expiresAt?: string }>;
+  careerPreferences?: { employmentTypes?: string[]; industries?: string[]; workModes?: string[] };
+  salaryPreferences?: { minimum?: number; target?: number; currency?: string; period?: string };
+  locationPreferences?: { locations?: string[]; remote?: boolean; willingToRelocate?: boolean };
+  studyPreferences?: { programs?: string[]; fields?: string[]; institutions?: string[]; levels?: string[]; locations?: string[] };
+  eligibility?: { workAuthorization?: string; sponsorshipRequired?: boolean; citizenship?: string; notes?: string };
 }
 
 /** One base resume: the user's own finished PDF and the job keywords that pick it. */

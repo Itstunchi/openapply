@@ -13,9 +13,11 @@
   "files": ["dist", "data", "templates", "ui", "examples"],
   "engines": { "node": ">=22.5" },
   "scripts": {
-    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js dist/mcp.js",
+    "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --import tsx --test 'test/**/*.test.ts'",
+    "test": "node scripts/test.mjs",
+    "dev": "tsx src/cli.ts ui",
+    "setup:security": "tsx src/security/setup.ts",
     "mcp": "tsx src/mcp.ts",
     "cli": "tsx src/cli.ts"
   },

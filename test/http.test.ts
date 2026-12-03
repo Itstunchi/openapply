@@ -9,7 +9,7 @@ import "./offline.js";
 const home = mkdtempSync(join(tmpdir(), "oa-http-"));
 process.env.OPENAPPLY_HOME = home;
 const db = await import("../src/db.js");
-const { startServer, packFile } = await import("../src/server/http.js");
+const { startServer, packFile, contentDisposition } = await import("../src/server/http.js");
 const { packDir } = await import("../src/paths.js");
 
 const ID = "greenhouse:acme:1";
@@ -286,6 +286,10 @@ test("pack files: non-ASCII and quoted names get a safe content-disposition", as
     ["简历 2026.pdf", "__ 2026.pdf", "%E7%AE%80%E5%8E%86%202026.pdf"], // not even latin1: a raw header throws (500)
     ['Jane "JD" O\'Doe.pdf', "Jane _JD_ O'Doe.pdf", "Jane%20%22JD%22%20O%27Doe.pdf"],
   ]) {
+    if (process.platform === "win32" && name.includes('"')) {
+      assert.equal(contentDisposition(name), `inline; filename="${ascii}"; filename*=UTF-8''${utf8}`);
+      continue;
+    }
     writeFileSync(join(dir, name), "%PDF-x");
     writeFileSync(join(dir, "pack.json"), JSON.stringify({ resumePdf: join(dir, name) }));
     const r = await fetch(`${srv.url}/files/packs/${enc(id)}/${enc(name)}`);

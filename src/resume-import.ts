@@ -52,19 +52,25 @@ const ligature = (c: string) => ({ "ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ":
 
 /** Minimal zip reader: central directory + inflateRaw. Returns one entry's bytes. */
 function zipEntry(buf: Buffer, name: string): Buffer | undefined {
+  const maxEntryBytes = 20 * 1024 * 1024;
   let eocd = buf.length - 22;
   while (eocd >= 0 && buf.readUInt32LE(eocd) !== 0x06054b50) eocd--;
   if (eocd < 0) return undefined;
   let p = buf.readUInt32LE(eocd + 16);
   for (let i = buf.readUInt16LE(eocd + 10); i > 0; i--) {
+    if (p < 0 || p + 46 > buf.length) return undefined;
     if (buf.readUInt32LE(p) !== 0x02014b50) break;
     const method = buf.readUInt16LE(p + 10), size = buf.readUInt32LE(p + 20);
     const nameLen = buf.readUInt16LE(p + 28), extra = buf.readUInt16LE(p + 30), comment = buf.readUInt16LE(p + 32);
     const local = buf.readUInt32LE(p + 42);
     if (buf.toString("utf8", p + 46, p + 46 + nameLen) === name) {
+      if (local < 0 || local + 30 > buf.length || buf.readUInt32LE(local) !== 0x04034b50) return undefined;
       const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+      if (start + size > buf.length) return undefined;
       const data = buf.subarray(start, start + size);
-      return method === 0 ? data : inflateRawSync(data);
+      if (method === 0) return data.length <= maxEntryBytes ? data : undefined;
+      if (method === 8) return inflateRawSync(data, { maxOutputLength: maxEntryBytes });
+      return undefined;
     }
     p += 46 + nameLen + extra + comment;
   }
@@ -79,6 +85,10 @@ function docxText(buf: Buffer): string {
     const text = par.replace(/<w:tab\/>/g, "\t").replace(/<w:br\/>/g, "\n").replace(/<[^>]+>/g, "");
     return text.trim() ? bullet + decodeEntities(text) : "";
   }).join("\n");
+}
+
+export function validateDocxBuffer(buf: Buffer): void {
+  if (!zipEntry(buf, "word/document.xml")) throw new Error("Not a readable .docx file (word/document.xml not found)");
 }
 
 function decodeEntities(s: string): string {

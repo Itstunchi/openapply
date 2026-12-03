@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, extname, join, resolve, sep } from "node:path";
+import { ZodError, z } from "zod";
 import { getJobFull } from "../details.js";
 import { getApplication, getJob, jobStats, kvGet, kvSet, listApplications, listEvents, searchJobs } from "../db.js";
 import { packPath, paths, pkgRoot } from "../paths.js";
@@ -15,6 +16,22 @@ import { packTodos } from "../tailor.js";
 import { appliedRows, assertNotDuplicate, DuplicateApplicationError, priorFields } from "../prior.js";
 import { companyWebsite } from "../website.js";
 import type { ApplicationStatus, Job, JobFilters } from "../types.js";
+import {
+  uploadDocument, getDocuments, readDocument, removeDocument, setPrimaryCv, importDocumentAsResume,
+  MAX_DOCUMENT_BYTES, DocumentValidationError,
+} from "../opportunityos/documents.js";
+import {
+  listAvailableProviderModels, listProviders, providerAssignments, providerInputSchema, ProviderModelError,
+  removeProvider, saveProvider,
+} from "../opportunityos/providers.js";
+import { agentOverview, agentTasks, recordBlockedAgentTask } from "../opportunityos/agents.js";
+import {
+  addNotification, listActivity, listNotifications, logActivity, markNotificationRead,
+} from "../opportunityos/store.js";
+import { appSettings, privacyStatus, updateAppSettings } from "../opportunityos/settings.js";
+import { profilePatchSchema, resumeSchema } from "../opportunityos/profile-validation.js";
+import { MasterKeyError } from "../opportunityos/credentials.js";
+import { askOpportunityAssistant, ChatProviderError, ChatRequestError } from "../opportunityos/chat.js";
 
 export interface ServerOptions {
   /** Static dashboard directory (default: <pkgRoot>/ui). */
@@ -37,6 +54,7 @@ const TYPES: Record<string, string> = {
 };
 const PACK_FILES = new Set(["resume.pdf", "cover-letter.pdf", "pack.json"]);
 const MAX_BODY = 1_000_000;
+const MAX_DOCUMENT_BODY = MAX_DOCUMENT_BYTES;
 
 let syncing = false;
 let lastReport: unknown;
@@ -66,6 +84,18 @@ async function readBody(req: IncomingMessage): Promise<any> {
   return body;
 }
 
+async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += bytes.length;
+    if (size > maxBytes) throw new HttpError(413, "Uploaded document is too large");
+    chunks.push(bytes);
+  }
+  return Buffer.concat(chunks);
+}
+
 function num(q: URLSearchParams, key: string): number | undefined {
   const v = q.get(key);
   if (v === null || v === "") return undefined;
@@ -75,10 +105,10 @@ function num(q: URLSearchParams, key: string): number | undefined {
 }
 
 /** RFC 6266: an ASCII-safe filename plus the exact name as RFC 5987 UTF-8, so any name is a valid header. */
-function contentDisposition(name: string): string {
+export function contentDisposition(name: string, disposition: "inline" | "attachment" = "inline"): string {
   const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, "_");
   const utf8 = encodeURIComponent(name).replace(/['()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
-  return `inline; filename="${ascii}"; filename*=UTF-8''${utf8}`;
+  return `${disposition}; filename="${ascii}"; filename*=UTF-8''${utf8}`;
 }
 
 /**
@@ -174,6 +204,168 @@ export async function startServer(
     const [a, b, c, d] = segs;
 
     if (a === "api") {
+      // ---- OpportunityOS integration and local records ----
+      if (b === "opportunities") {
+        if (method === "GET" && !c) {
+          const query = q.get("q") || undefined;
+          const filters: JobFilters = {
+            query, location: q.get("location") || undefined, company: q.get("company") || undefined,
+            remote: q.get("remote") === "1" ? true : undefined, postedWithinDays: num(q, "days"),
+            limit: num(q, "limit"), offset: num(q, "offset"),
+          };
+          const service = await mod("opportunityos/openapply");
+          const found = service.searchOpportunities(filters);
+          return send(res, 200, { total: found.total, jobs: found.jobs.map(trunc) });
+        }
+        if (method === "GET" && c === "matches" && !d) {
+          const service = await mod("opportunityos/openapply");
+          return send(res, 200, service.matchOpportunities({
+            limit: num(q, "limit"), postedWithinDays: num(q, "days"), query: q.get("q") || undefined,
+          }));
+        }
+        if (method === "GET" && c && c !== "matches" && !d) {
+          const service = await mod("opportunityos/openapply");
+          const result = await service.opportunityDetails(c);
+          if (!result) throw new HttpError(404, `Unknown opportunity: ${c}`);
+          return send(res, 200, result);
+        }
+        if (method === "POST" && c && d === "save") {
+          const body = await readBody(req);
+          const note = z.object({ notes: z.string().max(2000).optional() }).strict().parse(body);
+          const service = await mod("opportunityos/openapply");
+          return send(res, 200, service.trackOpportunity(c, undefined, note.notes));
+        }
+        if (method === "POST" && c && d === "status") {
+          const body = await readBody(req);
+          const status = z.object({
+            status: z.enum(["saved", "drafted", "filled", "approved", "submitted", "needs_human", "interview", "offer", "rejected", "withdrawn", "ghosted"]),
+            note: z.string().max(2000).optional(),
+          }).strict().parse(body);
+          if (status.status === "approved") throw new HttpError(400, "Approval requires the existing filled-form confirmation code.");
+          const service = await mod("opportunityos/openapply");
+          return send(res, 200, service.trackOpportunity(c, status.status, status.note));
+        }
+        if (method === "POST" && c === "sync" && !d) {
+          const sync = await fn<() => Promise<unknown>>("opportunityos/openapply", "synchronizeOpportunities");
+          if (syncing || autoSyncRunning()) return send(res, 200, { started: false, running: true });
+          syncing = true;
+          lastSyncError = undefined;
+          sync().then(report => {
+            lastReport = report;
+            kvSet("lastSyncReport", JSON.stringify(report));
+            const newJobs = (report as { newJobs?: number })?.newJobs ?? 0;
+            if (newJobs > 0) addNotification("Job sync complete", `${newJobs} new opportunities were added to your local index.`);
+            logActivity("sync", "Completed an OpenApply opportunity sync");
+          })
+            .catch(error => { lastSyncError = error instanceof Error ? error.message : String(error); })
+            .finally(() => { syncing = false; });
+          return send(res, 200, { started: true });
+        }
+      }
+
+      if (b === "applications" && !c && method === "GET") return send(res, 200, pipeline());
+
+      if (b === "documents") {
+        if (method === "GET" && req.headers["x-openapply"] !== "1") throw new HttpError(403, "Missing X-OpenApply header");
+        if (method === "GET" && !c) return send(res, 200, getDocuments());
+        if (method === "POST" && !c) {
+          if (req.headers["content-type"] !== "application/octet-stream") throw new HttpError(415, "Upload documents as application/octet-stream.");
+          const nameHeader = req.headers["x-document-name"];
+          const category = req.headers["x-document-category"];
+          if (typeof nameHeader !== "string" || typeof category !== "string") throw new HttpError(400, "Document name and category headers are required.");
+          let name: string;
+          try { name = decodeURIComponent(nameHeader); } catch { throw new HttpError(400, "Document name encoding is invalid."); }
+          const document = await uploadDocument(name, category, await readRawBody(req, MAX_DOCUMENT_BODY));
+          logActivity("document", `Uploaded ${document.category} document: ${document.name}`);
+          return send(res, 201, document);
+        }
+        if (c && method === "POST" && d === "primary") {
+          const document = setPrimaryCv(c);
+          logActivity("document", `Selected a primary CV: ${document.name}`);
+          return send(res, 200, document);
+        }
+        if (c && method === "POST" && d === "import") {
+          const resume = await importDocumentAsResume(c);
+          logActivity("document", "Imported the selected CV into the editable master resume");
+          return send(res, 200, { resume });
+        }
+        if (c && method === "GET" && d === "download") {
+          const result = await readDocument(c);
+          if (!result) throw new HttpError(404, "Document not found");
+          const mime = result.document.extension === ".pdf" ? "application/pdf" : "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+          res.writeHead(200, {
+            "content-type": mime, "content-disposition": contentDisposition(result.document.name, "attachment"),
+            "cache-control": "no-store", "x-content-type-options": "nosniff",
+          });
+          res.end(result.bytes);
+          return;
+        }
+        if (c && method === "DELETE" && !d) {
+          if (!await removeDocument(c)) throw new HttpError(404, "Document not found");
+          logActivity("document", "Deleted a private document");
+          return send(res, 200, { deleted: true });
+        }
+      }
+
+      if (b === "providers") {
+        if (method === "GET" && c === "assignments" && !d) return send(res, 200, providerAssignments());
+        if (method === "GET" && !c) return send(res, 200, listProviders());
+        if (method === "POST" && c === "models" && !d) {
+          const models = await listAvailableProviderModels(await readBody(req));
+          return send(res, 200, { models });
+        }
+        if (method === "POST" && !c) {
+          const input = providerInputSchema.parse(await readBody(req));
+          return send(res, 201, saveProvider(input));
+        }
+        if (method === "PUT" && c && !d) {
+          const input = providerInputSchema.omit({ id: true }).parse(await readBody(req));
+          return send(res, 200, saveProvider({ ...input, id: c }));
+        }
+        if (method === "DELETE" && c && !d) {
+          if (!removeProvider(c)) throw new HttpError(404, "Provider not found");
+          return send(res, 200, { deleted: true });
+        }
+      }
+
+      if (b === "chat" && method === "POST" && !c) {
+        const result = await askOpportunityAssistant(await readBody(req));
+        return send(res, 200, result);
+      }
+
+      if (b === "agents") {
+        if (method === "GET" && !c) return send(res, 200, agentOverview());
+        if (method === "GET" && c === "tasks" && !d) return send(res, 200, agentTasks());
+        if (method === "POST" && c && d === "tasks") {
+          const input = z.object({ action: z.string().min(1).max(100) }).strict().parse(await readBody(req));
+          return send(res, 202, recordBlockedAgentTask(c, input.action));
+        }
+      }
+
+      if (b === "activity" && method === "GET" && !c) {
+        const limit = Math.min(num(q, "limit") ?? 100, 200);
+        const osEvents = listActivity(limit).map(e => ({ id: `os-${e.id}`, kind: e.kind, summary: e.summary, createdAt: e.createdAt }));
+        const appEvents = listEvents(undefined, limit).map(e => ({
+          id: `openapply-${e.id}`, kind: e.kind, summary: describeEvent(e), createdAt: e.at,
+        }));
+        return send(res, 200, [...osEvents, ...appEvents].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit));
+      }
+
+      if (b === "notifications") {
+        if (method === "GET" && !c) return send(res, 200, listNotifications());
+        if (method === "POST" && c && d === "read") {
+          const input = z.object({ read: z.boolean() }).strict().parse(await readBody(req));
+          if (!/^\d+$/.test(c) || !markNotificationRead(Number(c), input.read)) throw new HttpError(404, "Notification not found");
+          return send(res, 200, { updated: true });
+        }
+      }
+
+      if (b === "settings" && !c) {
+        if (method === "GET") return send(res, 200, appSettings());
+        if (method === "PUT") return send(res, 200, updateAppSettings(await readBody(req)));
+      }
+      if (b === "security" && !c && method === "GET") return send(res, 200, privacyStatus());
+
       // ---- stats / pipeline ----
       if (method === "GET" && b === "stats" && !c) {
         let profile: unknown = null;
@@ -338,7 +530,21 @@ export async function startServer(
         if (method === "PUT") {
           const body = await readBody(req);
           if (!body || typeof body !== "object" || Array.isArray(body)) throw new HttpError(400, "Body must be a JSON object");
-          return send(res, 200, (await fn("profile", "saveProfile"))(body));
+          const m = await mod("profile");
+          if (Object.hasOwn(body, "profile") || Object.hasOwn(body, "resume")) {
+            const envelope = z.object({
+              profile: profilePatchSchema.optional(),
+              resume: resumeSchema.optional(),
+            }).strict().refine(value => value.profile !== undefined || value.resume !== undefined).parse(body);
+            const profile = envelope.profile ? m.saveProfile(envelope.profile) : m.loadProfile() ?? null;
+            if (envelope.resume) m.saveResume(envelope.resume);
+            logActivity("profile", "Updated profile and resume information");
+            return send(res, 200, { profile, resume: m.loadResume?.() ?? null, status: m.profileStatus?.() ?? null });
+          }
+          const profile = profilePatchSchema.parse(body);
+          const saved = m.saveProfile(profile);
+          logActivity("profile", "Updated user profile information");
+          return send(res, 200, saved);
         }
       }
 
@@ -354,7 +560,13 @@ export async function startServer(
           if (syncing || autoSyncRunning()) return send(res, 200, { started: false, running: true });
           syncing = true;
           lastSyncError = undefined;
-          sync().then(r => { lastReport = r; kvSet("lastSyncReport", JSON.stringify(r)); })
+          sync().then(r => {
+            lastReport = r;
+            kvSet("lastSyncReport", JSON.stringify(r));
+            const newJobs = (r as { newJobs?: number })?.newJobs ?? 0;
+            if (newJobs > 0) addNotification("Job sync complete", `${newJobs} new opportunities were added to your local index.`);
+            logActivity("sync", "Completed an OpenApply opportunity sync");
+          })
             .catch(e => { lastSyncError = e instanceof Error ? e.message : String(e); })
             .finally(() => { syncing = false; });
           return send(res, 200, { started: true });
@@ -405,6 +617,12 @@ export async function startServer(
       if (res.headersSent) { res.end(); return; }
       if (e instanceof HttpError) return send(res, e.status, { error: e.message });
       if (e instanceof DuplicateApplicationError) return send(res, 409, { error: e.message, priorApplications: e.priors });
+      if (e instanceof ZodError) return send(res, 400, { error: e.issues.map(issue => `${issue.path.join(".") || "input"}: ${issue.message}`).join("; ") });
+      if (e instanceof DocumentValidationError) return send(res, 400, { error: e.message });
+      if (e instanceof MasterKeyError) return send(res, 503, { error: e.message });
+      if (e instanceof ProviderModelError) return send(res, e.status, { error: e.message });
+      if (e instanceof ChatRequestError) return send(res, 400, { error: e.message });
+      if (e instanceof ChatProviderError) return send(res, 502, { error: e.message });
       // Errors thrown by track/db on bad input are the caller's fault; anything else is ours.
       const msg = e instanceof Error ? e.message : String(e);
       const status = /^(Unknown (job|status)|Cannot (approve|fill|edit|keep|draft|follow up)|No pack for|Busy:|A (draft needs|LinkedIn draft))/.test(msg) ? 400 : 500;

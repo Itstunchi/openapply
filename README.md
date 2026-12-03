@@ -71,7 +71,7 @@ codex mcp add openapply -- node /absolute/path/to/openapply/dist/mcp.js
 
 Cursor, Claude Desktop and other clients take the usual `mcpServers` entry: `{ "openapply": { "command": "node", "args": ["/absolute/path/to/openapply/dist/mcp.js"] } }`.
 
-The dashboard drafts packs by running the `claude` command on your PATH. Point `OPENAPPLY_CLAUDE_BIN` at another binary if yours lives elsewhere.
+The existing OpenApply dashboard drafts packs by running the `claude` command on your PATH. Point `OPENAPPLY_CLAUDE_BIN` at another binary if yours lives elsewhere. OpportunityOS also includes optional server-side AI provider adapters; agent workflows are not enabled yet.
 
 Then ask your agent something like: *"Use OpenApply. Import my resume from ~/resume.pdf, find remote product roles that fit me, and get the best one ready. Show me before you submit anything."*
 
@@ -111,7 +111,7 @@ Plus a `find_and_apply` prompt. The server also ships instructions that tell the
 
 - **Index**: `src/sources/*` fetch each ATS's public JSON API and free feeds; `src/sync.ts` runs them through a 16-way pool into SQLite with FTS5 (`src/db.ts`). Roles that disappear from a board are marked closed. `discover_company` finds and adds any company's board by name (a Workday employer by its myworkdayjobs.com career-site URL).
 - **Matching**: `src/match.ts` scores roles against your target titles, keywords, resume terms, location, remote preference, salary floor and recency, with reasons.
-- **Tailoring**: OpenApply makes no LLM calls. `get_tailoring_brief` hands your agent the posting, your master resume, your voice samples and the rules; the agent writes; `save_application_pack` runs the truth and voice guards and renders one-page PDFs with Chromium.
+- **Tailoring**: The existing OpenApply MCP path hands your agent the posting, your master resume, your voice samples and the rules; the agent writes; `save_application_pack` runs the truth and voice guards and renders one-page PDFs with Chromium. Optional OpportunityOS provider adapters are implemented server-side, but no web agent workflow invokes them yet.
 - **Why-us drafts**: `draft_why_us` (and the dashboard's Draft button beside a why-us TODO) hands the agent the posting, your resume bullets, `profile.proofPoints` and `profile.avoidClaims`, and saves one 60 to 110 word paragraph that ties one company fact to one thing you did. It lands as "Drafted, review": Fill stays locked until you edit it or click Keep it. With no honest link it saves a short stub you must rewrite. Extra guards on these answers: length, names the company, no dashes, no "honestly", no three-item lists, nothing on the avoid list.
 - **Applying**: `src/apply/*` drives a persistent, visible Chromium profile with adapters for Greenhouse, Lever and Ashby plus a generic form filler. Profile basics, files, work authorization, EEO (declined by default) and saved answers are mapped automatically; anything required and unknown comes back as `missing` for your agent to ask you.
 - **Dashboard**: `openapply ui` serves `ui/` and a local JSON API bound to 127.0.0.1 with Host, Origin and header checks.
@@ -126,11 +126,16 @@ State: `~/.openapply/` holds `openapply.db`, `profile.json`, `resume.json`, `pac
 ## Development
 
 ```bash
+npm run dev          # local dashboard at http://127.0.0.1:4646
+npm run setup:security  # create .env.local with a local encryption key
 npm test             # unit + integration tests (fixture ATS forms, MCP over stdio)
 npm run typecheck
+npm run build
 npx tsx scripts/live-sources.ts            # hit one real board per source
 npx tsx scripts/live-fill.ts <applyUrl>    # fill a real form with a fictional profile; never submits
 ```
+
+The OpportunityOS AI Chat page uses server-side provider assignments for questions and reviewable answer drafts. Profile/resume context is sent only when you opt in for that chat request. Chat suggestions are copied for you to review; they never change a form or submit an application. AI Provider Settings can load model IDs from the selected provider and labels known free-tier and paid options.
 
 Architecture and module contracts: [ARCHITECTURE.md](ARCHITECTURE.md).
 

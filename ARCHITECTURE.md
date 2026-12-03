@@ -8,9 +8,10 @@ A free, local, open-source take on "let your agent apply for you". One Node pack
 
 Design principles
 
-1. **Free.** No paid API, no account, no server. Job data comes from public ATS JSON APIs and free feeds.
-   No LLM calls inside the server: the *client's* model (Claude, GPT) does the writing. The server hands it
-   briefs and stores, checks and renders what it writes.
+1. **Free.** No paid API or account is required. Job data comes from public ATS JSON APIs and free feeds.
+   The existing OpenApply MCP tailoring path uses the *client's* model (Claude, GPT) to do the writing; the server hands it
+   briefs and stores, checks and renders what it writes. OpportunityOS adds optional server-side provider adapters,
+   but no agent workflow invokes those adapters yet.
 2. **Never invent.** The tailored resume is checked against the master resume (truth guard): new numbers,
    employers, titles, schools or dates that are not in the master are flagged as warnings.
 3. **Human approval before submit.** `fill` returns a one-time confirmation code and a screenshot. `submit`

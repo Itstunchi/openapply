@@ -5,6 +5,9 @@ import { chromium } from "playwright";
 import * as db from "./db.js";
 import { join } from "node:path";
 import { home, pkgRoot } from "./paths.js";
+import { loadLocalEnvFile } from "./local-env.js";
+
+loadLocalEnvFile();
 
 const HELP = `openapply: free, local job-search agent toolkit
 
@@ -104,12 +107,29 @@ async function main() {
       console.log(`OpenApply dashboard: ${s.url}  (Ctrl+C to stop)`);
       // Keeps the index under a day old while the main dashboard runs; previews on other ports leave it alone.
       const { autoSyncWanted, startAutoSync } = await import("./autosync.js");
-      if (autoSyncWanted(port)) startAutoSync();
-      // A restart or Ctrl+C takes the fill browser with it; otherwise Dia lives on, orphaned, with every old tab.
-      for (const sig of ["SIGTERM", "SIGINT"] as const) process.once(sig, () => {
-        setTimeout(() => process.exit(0), 15_000).unref(); // Dia takes ~11 s to close; launchd kills at 20 s
-        import("./apply/browser.js").then(b => b.closeBrowser()).finally(() => process.exit(0));
-      });
+      const autoSync = autoSyncWanted(port) ? startAutoSync() : undefined;
+      let shuttingDown = false;
+      const shutdown = () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        const timeout = setTimeout(() => {
+          console.error("Timed out while closing the dashboard and browser.");
+          process.exit(1);
+        }, 15_000);
+        autoSync?.stop();
+        Promise.all([
+          s.close(),
+          import("./apply/browser.js").then(b => b.closeBrowser()),
+        ]).then(() => {
+          clearTimeout(timeout);
+          process.exit(0);
+        }, error => {
+          clearTimeout(timeout);
+          console.error("Could not close the dashboard cleanly:", error instanceof Error ? error.message : error);
+          process.exit(1);
+        });
+      };
+      for (const sig of ["SIGTERM", "SIGINT"] as const) process.once(sig, shutdown);
       return; // server keeps the process alive
     }
     case "mcp":

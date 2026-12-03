@@ -27,6 +27,8 @@ const ICON = {
   columns: '<svg viewBox="0 0 20 20"><rect x="3" y="3.5" width="4" height="13" rx="1.2"/><rect x="8" y="3.5" width="4" height="9" rx="1.2"/><rect x="13" y="3.5" width="4" height="6" rx="1.2"/></svg>',
   search: '<svg viewBox="0 0 20 20"><circle cx="8.5" cy="8.5" r="5.5"/><path d="M13 13l4 4"/></svg>',
   user: '<svg viewBox="0 0 20 20"><circle cx="10" cy="7" r="3.5"/><path d="M3.5 17c.8-3.3 3.4-5 6.5-5s5.7 1.7 6.5 5"/></svg>',
+  paper: '<svg viewBox="0 0 20 20"><path d="M5 2.8h7l3 3V17a.8.8 0 0 1-.8.8H5.8A.8.8 0 0 1 5 17z"/><path d="M12 3v3h3M7.5 10h5M7.5 13h5"/></svg>',
+  chat: '<svg viewBox="0 0 20 20"><path d="M3 4.5A1.5 1.5 0 0 1 4.5 3h11A1.5 1.5 0 0 1 17 4.5v8a1.5 1.5 0 0 1-1.5 1.5H9l-4.5 3v-3H4.5A1.5 1.5 0 0 1 3 12.5z"/><path d="M6.5 7h7M6.5 10h5"/></svg>',
   ext: '<svg viewBox="0 0 20 20"><path d="M11 4h5v5M16 4l-7 7M14 12v3.5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7.5a1 1 0 0 1 1-1h3.5"/></svg>',
   x: '<svg viewBox="0 0 20 20"><path d="M5 5l10 10M15 5L5 15"/></svg>',
   sync: '<svg viewBox="0 0 20 20"><path d="M16 10a6 6 0 0 1-10.3 4.2M4 10a6 6 0 0 1 10.3-4.2"/><path d="M14.5 2.5v3.3h-3.3M5.5 17.5v-3.3h3.3"/></svg>',
@@ -47,6 +49,7 @@ const S = {
   demo: false,
   demoReason: "",
   stats: null,
+  settings: null,
   followups: [],
   drafts: [],
   profileData: null,
@@ -79,8 +82,7 @@ function startDemo(reason) {
 
 async function api(method, path, body) {
   if (S.demo) return demo.request(method, path, body);
-  const opts = { method, headers: { Accept: "application/json" } };
-  if (method !== "GET") opts.headers["X-OpenApply"] = "1";
+  const opts = { method, headers: { Accept: "application/json", "X-OpenApply": "1" } };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
@@ -109,13 +111,17 @@ async function jobDetail(id, fresh = false) {
 }
 
 async function refreshGlobals() {
-  const [stats, fu, prof, out, br, td] = await Promise.allSettled([get("/api/stats"), get("/api/followups"), get("/api/profile"), get("/api/outreach"), get("/api/browser"), get("/api/todos")]);
+  const [stats, fu, prof, out, br, td, settings] = await Promise.allSettled([get("/api/stats"), get("/api/followups"), get("/api/profile"), get("/api/outreach"), get("/api/browser"), get("/api/todos"), get("/api/settings")]);
   if (stats.status === "fulfilled" && stats.value) S.stats = stats.value;
   S.browser = br.status === "fulfilled" ? br.value : null;
   if (td.status === "fulfilled" && Array.isArray(td.value)) S.todos = td.value;
   S.followups = fu.status === "fulfilled" && Array.isArray(fu.value) ? fu.value : [];
   S.drafts = out.status === "fulfilled" && Array.isArray(out.value) ? out.value.filter((o) => o.status === "draft") : [];
   if (prof.status === "fulfilled" && prof.value) S.profileData = prof.value;
+  if (settings.status === "fulfilled" && settings.value) {
+    S.settings = settings.value;
+    document.documentElement.dataset.theme = settings.value.theme === "system" ? "" : settings.value.theme;
+  }
   renderChrome();
 }
 
@@ -144,6 +150,7 @@ function money(n, cur = "USD") {
   return sym ? sym + v : `${v} ${cur}`;
 }
 function salary(j) {
+  if (S.settings?.showSalary === false) return null;
   if (!j || (!j.salaryMin && !j.salaryMax)) return null;
   if (j.salaryMin && j.salaryMax && j.salaryMin !== j.salaryMax) return `${money(j.salaryMin, j.salaryCurrency)}–${money(j.salaryMax, j.salaryCurrency)}`;
   return money(j.salaryMin || j.salaryMax, j.salaryCurrency);
@@ -237,15 +244,25 @@ function describeEvent(e) {
 // chrome
 
 const NAV = [
-  ["today", "Today", "t", "today"],
-  ["scoreboard", "Scoreboard", "b", "target", "", "Score"],
-  ["review", "Review", "r", "check"],
-  ["matches", "Matches", "m", "spark"],
-  ["answers", "Answers", "w", "pen", "hide-m"],
-  ["outreach", "Outreach", "o", "send"],
-  ["pipeline", "Pipeline", "p", "columns"],
-  ["search", "Search", "s", "search", "hide-m"],
-  ["profile", "Profile", "f", "user"],
+  ["today", "Dashboard", "t", "today", "", "Home"],
+  ["profile", "My Profile", "f", "user", "", "Profile"],
+  ["documents", "CV & Documents", "c", "paper", "", "CV"],
+  ["discover", "Discover Opportunities", "i", "search", "", "Discover"],
+  ["opportunity", "Opportunity Details", "d", "ext", "hide-m", "Details"],
+  ["pipeline", "Applications Tracker", "p", "columns", "", "Tracker"],
+  ["agents", "AI Agents", "a", "spark", "", "Agents"],
+  ["providers", "AI Provider Settings", "v", "target", "", "AI"],
+  ["chat", "AI Chat", "h", "chat", "", "Chat"],
+  ["activity", "Activity Logs", "l", "columns", "", "Logs"],
+  ["notifications", "Notifications", "n", "check", "", "Alerts"],
+  ["settings", "General Settings", "e", "pen", "", "Settings"],
+  ["security", "Security & Privacy", "u", "warn", "", "Privacy"],
+  ["scoreboard", "Scoreboard", "b", "target", "hide-m", "Score"],
+  ["review", "Review", "r", "check", "hide-m", "Review"],
+  ["matches", "Matches", "m", "spark", "hide-m", "Matches"],
+  ["answers", "Answers", "w", "pen", "hide-m", "Answers"],
+  ["outreach", "Outreach", "o", "send", "hide-m", "Outreach"],
+  ["search", "Search", "s", "search", "hide-m", "Search"],
 ];
 
 function renderChrome() {
@@ -259,7 +276,7 @@ function renderChrome() {
     return "";
   };
   $("#nav").innerHTML = String(html`${NAV.map(([name, label, key, ic, cls, shortLabel]) => html`
-    <a href="#/${name}" class="${cls || ""}" ${S.route.name === name ? raw('aria-current="page"') : ""} title="${label} (g then ${key})">
+    <a href="#/${name}" class="${cls || ""}" ${S.route.name === name ? raw('aria-current="page"') : ""} title="${key ? `${label} (g then ${key})` : label}">
       ${icon(ic)}<span class="lbl">${shortLabel ? html`<span class="lbl-l">${label}</span><span class="lbl-s" aria-hidden="true">${shortLabel}</span>` : label}</span>${count(name)}
     </a>`)}`);
   const lastSync = S.stats?.jobs?.lastSync;
@@ -285,7 +302,13 @@ function renderChrome() {
 // router
 
 const view = $("#view");
-const VIEWS = { today: viewToday, scoreboard: viewScoreboard, review: viewReview, answers: viewAnswers, matches: viewMatches, outreach: viewOutreach, pipeline: viewPipeline, search: viewSearch, profile: viewProfile };
+const VIEWS = {
+  today: viewToday, scoreboard: viewScoreboard, review: viewReview, answers: viewAnswers,
+  matches: viewMatches, outreach: viewOutreach, pipeline: viewPipeline, search: viewSearch,
+  profile: viewProfile, documents: viewDocuments, discover: viewDiscover,
+  opportunity: viewOpportunity, agents: viewAgents, providers: viewProviders,
+  chat: viewChat, activity: viewActivity, notifications: viewNotifications, settings: viewSettings, security: viewSecurity,
+};
 
 function parseHash() {
   const h = location.hash.replace(/^#\/?/, "");
@@ -1506,9 +1529,32 @@ async function viewProfile() {
     <div class="tags" data-path="${path}" data-kind="tags" data-values="${JSON.stringify(arr || [])}" aria-labelledby="lb-${path}">
       ${(arr || []).map((x) => tagChip(x))}<input aria-label="Add to ${label}" placeholder="${(arr || []).length ? "" : "Type and press Enter"}">
     </div>${hint && html`<span class="hint">${hint}</span>`}</div>`;
+  const recordRow = (row, fields, label, index) => html`<article class="record-row">
+    <div class="record-grid">${fields.map((field) => html`<div class="f ${field.full || field.list ? "full" : ""}">
+      <label><span>${field.label}</span>
+      ${field.list
+        ? html`<textarea class="input" rows="2" data-field="${field.key}">${Array.isArray(row[field.key]) ? row[field.key].join("\n") : ""}</textarea>`
+        : html`<input class="input" type="${field.type || "text"}" data-field="${field.key}" value="${row[field.key] ?? ""}">`}
+      </label>
+    </div>`)}</div>
+    <button type="button" class="btn danger-ghost sm" data-action="record-remove" aria-label="Remove ${label} ${index}">Remove</button>
+  </article>`;
+  const recordEditor = (path, label, rows, fields, hint) => html`
+    <div class="record-editor full" data-record-list data-path="${path}" data-fields="${JSON.stringify(fields)}">
+      <div class="record-title"><b>${label}</b>${hint && html`<span class="hint">${hint}</span>`}</div>
+      <div class="record-items">${(rows || []).map((row, i) => recordRow(row, fields, label, i + 1))}</div>
+      <template>${recordRow({}, fields, label, 1)}</template>
+      <button type="button" class="btn sm" data-action="record-add">Add ${label.replace(/s$/, "")}</button>
+    </div>`;
+  const educationRows = p.education?.length ? p.education : (d?.resume?.education || []).map((e) => ({
+    school: e.school, degree: e.degree, discipline: e.details?.join(", "),
+    startYear: /^\d{4}$/.test(e.start || "") ? Number(e.start) : undefined,
+    endYear: /^\d{4}$/.test(e.end || "") ? Number(e.end) : undefined,
+  }));
+  const resume = d?.resume || {};
 
   paint(id, html`
-    <div class="head"><div><div class="eyebrow">Profile</div><h1 class="title">${[p.firstName, p.lastName].filter(Boolean).join(" ") || "Your profile"}</h1>
+    <div class="head"><div><div class="eyebrow">My Profile</div><h1 class="title">${[p.firstName, p.lastName].filter(Boolean).join(" ") || "Your profile"}</h1>
       <p class="lede">What your agent puts on every form, and what it looks for. Your agent reads this; you have the final say.</p>
       ${missing.length > 0 && html`<div class="profile-missing"><span class="chip warn">Missing</span>${missing.map((m) => html`<span class="chip">${human(m)}</span>`)}</div>`}
     </div></div>
@@ -1535,6 +1581,58 @@ async function viewProfile() {
           </div></fieldset>
         <fieldset class="fs"><legend>Exclusions</legend><p class="help">Never shown, never applied to.</p>
           <div class="fgrid">${tags("targets.excludeCompanies", "Companies", t.excludeCompanies)}${tags("targets.excludeKeywords", "Keywords", t.excludeKeywords)}</div></fieldset>
+        <fieldset class="fs"><legend>Career and location preferences</legend><p class="help">These preferences help matching; leave unset when you have no preference.</p>
+          <div class="fgrid">
+            ${tags("careerPreferences.employmentTypes", "Employment types", p.careerPreferences?.employmentTypes)}
+            ${tags("careerPreferences.industries", "Industries", p.careerPreferences?.industries)}
+            ${tags("careerPreferences.workModes", "Work modes", p.careerPreferences?.workModes)}
+            ${tags("locationPreferences.locations", "Preferred locations", p.locationPreferences?.locations)}
+            ${tri("locationPreferences.remote", "Remote work preferred", p.locationPreferences?.remote)}
+            ${tri("locationPreferences.willingToRelocate", "Open to relocation", p.locationPreferences?.willingToRelocate)}
+          </div></fieldset>
+        <fieldset class="fs"><legend>Salary preferences</legend><p class="help">Amounts are optional and never inferred from job listings.</p>
+          <div class="fgrid">${text("salaryPreferences.minimum", "Minimum", p.salaryPreferences?.minimum, { type: "number" })}
+            ${text("salaryPreferences.target", "Target", p.salaryPreferences?.target, { type: "number" })}
+            ${text("salaryPreferences.currency", "Currency", p.salaryPreferences?.currency, { ph: "USD" })}
+            ${text("salaryPreferences.period", "Pay period", p.salaryPreferences?.period, { ph: "Annual, hourly..." })}</div></fieldset>
+        <fieldset class="fs"><legend>Study preferences</legend><p class="help">Optional education and study goals, separate from completed qualifications.</p>
+          <div class="fgrid">${tags("studyPreferences.programs", "Programs", p.studyPreferences?.programs)}
+            ${tags("studyPreferences.fields", "Fields of study", p.studyPreferences?.fields)}
+            ${tags("studyPreferences.institutions", "Institutions", p.studyPreferences?.institutions)}
+            ${tags("studyPreferences.levels", "Study levels", p.studyPreferences?.levels)}
+            ${tags("studyPreferences.locations", "Study locations", p.studyPreferences?.locations)}</div></fieldset>
+        <fieldset class="fs"><legend>Eligibility information</legend><p class="help">Only information you enter is saved or used on applications.</p>
+          <div class="fgrid">${text("eligibility.workAuthorization", "Work authorization", p.eligibility?.workAuthorization)}
+            ${text("eligibility.citizenship", "Citizenship / residency", p.eligibility?.citizenship)}
+            ${tri("eligibility.sponsorshipRequired", "Sponsorship required", p.eligibility?.sponsorshipRequired)}
+            ${text("eligibility.notes", "Additional eligibility notes", p.eligibility?.notes, { full: true })}</div></fieldset>
+        <fieldset class="fs"><legend>Education history</legend><p class="help">Add only schools and dates you can verify.</p>
+          ${recordEditor("education", "Education entry", educationRows, [
+            { key: "school", label: "School", full: true }, { key: "degree", label: "Degree" },
+            { key: "discipline", label: "Field of study" }, { key: "startYear", label: "Start year", type: "number" },
+            { key: "endYear", label: "End year", type: "number" },
+          ])}</fieldset>
+        <fieldset class="fs"><legend>Certifications</legend><p class="help">Keep dates and issuers accurate; remove expired or incorrect entries.</p>
+          ${recordEditor("certifications", "Certification", p.certifications, [
+            { key: "name", label: "Certification", full: true }, { key: "issuer", label: "Issuer" },
+            { key: "issuedAt", label: "Issued" }, { key: "expiresAt", label: "Expires" },
+          ])}</fieldset>
+        <fieldset class="fs"><legend>Employment history and projects</legend><p class="help">These are the editable facts used by the resume truth checks.</p>
+          <div class="fgrid">
+            ${text("resume.headline", "Resume headline", resume.headline)}
+            <div class="f full"><label for="pf-resume-summary">Resume summary</label><textarea class="input" id="pf-resume-summary" rows="3" data-path="resume.summary" data-kind="text">${resume.summary || ""}</textarea></div>
+            ${tags("resume.skills", "Skills", resume.skills, "Skills are saved on the structured master resume.")}
+            ${recordEditor("resume.experience", "Employment entry", resume.experience, [
+              { key: "company", label: "Employer" }, { key: "title", label: "Job title" },
+              { key: "location", label: "Location" }, { key: "start", label: "Start date" },
+              { key: "end", label: "End date" }, { key: "bullets", label: "Verified accomplishments (one per line)", list: true, full: true },
+            ])}
+            ${recordEditor("resume.projects", "Project", resume.projects, [
+              { key: "name", label: "Project name" }, { key: "link", label: "Link" },
+              { key: "description", label: "Description", full: true },
+              { key: "bullets", label: "Verified details (one per line)", list: true, full: true },
+            ])}
+          </div></fieldset>
         <fieldset class="fs"><legend>Voluntary self-identification</legend><p class="help">Declined by default. Your agent never guesses these.</p>
           <div class="fgrid">${Object.keys(EEO_OPTS).map((k) => {
             const cur = p.eeo?.[k] || EEO_OPTS[k][0];
@@ -1547,7 +1645,7 @@ async function viewProfile() {
           <button type="submit" class="btn primary sm">Save profile</button></div>
       </form>
       <aside class="resume-side">
-        <div class="section-head" style="margin-top:0"><h2>Master resume</h2><span class="aside">Read only</span></div>
+        <div class="section-head" style="margin-top:0"><h2>Master resume</h2><span class="aside">Preview</span></div>
         <p class="muted" style="font-size:12.5px;margin:-4px 0 12px">The source of truth. Every tailored resume is checked against it, so new numbers, titles or employers get flagged.</p>
         ${resumePaper(d?.resume)}
       </aside>
@@ -1556,12 +1654,14 @@ async function viewProfile() {
 const tagChip = (x) => html`<span class="tag" data-v="${x}">${x}<button type="button" aria-label="Remove ${x}" data-action="tag-rm">${icon("x")}</button></span>`;
 
 function collectProfile() {
-  const patch = {};
+  const patch = {}, resumePatch = {};
   const set = (path, v) => {
     const keys = path.split(".");
-    let o = patch;
+    const root = keys[0] === "resume" ? resumePatch : patch;
+    if (keys[0] === "resume") keys.shift();
+    let o = root;
     keys.slice(0, -1).forEach((k) => { o[k] = o[k] || {}; o = o[k]; });
-    o[keys[keys.length - 1]] = v;
+    if (keys.length) o[keys[keys.length - 1]] = v;
   };
   for (const el of $$("#profileForm [data-path]")) {
     const kind = el.dataset.kind, path = el.dataset.path;
@@ -1571,13 +1671,52 @@ function collectProfile() {
     else if (kind === "tags") set(path, JSON.parse(el.dataset.values || "[]"));
     else if (kind === "tri") { const c = $("input:checked", el); if (c && c.value) set(path, c.value === "yes"); }
   }
-  return patch;
+  for (const box of $$("#profileForm [data-record-list]")) {
+    const fields = JSON.parse(box.dataset.fields || "[]");
+    const records = $$(".record-row", box).map((row) => {
+      const item = {};
+      for (const field of fields) {
+        const el = $(`[data-field="${field.key}"]`, row);
+        if (!el) continue;
+        const value = el.value.trim();
+        if (field.list) item[field.key] = value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+        else if (field.type === "number") { if (value) item[field.key] = Number(value); }
+        else if (value) item[field.key] = value;
+      }
+      return item;
+    }).filter((item) => Object.keys(item).length > 0);
+    set(box.dataset.path, records);
+  }
+  const currentResume = S.profileData?.resume;
+  const hasResumeContent = currentResume || (resumePatch.summary || resumePatch.headline
+    || resumePatch.experience?.length || resumePatch.projects?.length || resumePatch.skills?.length || patch.education?.length);
+  if (!hasResumeContent) return patch;
+  const p = { ...(S.profileData?.profile || {}), ...patch };
+  const displayName = [p.firstName, p.lastName].filter(Boolean).join(" ").trim();
+  const education = patch.education?.map((e) => ({
+    school: e.school, ...(e.degree && { degree: e.degree }), ...(e.discipline && { details: [e.discipline] }),
+    ...(e.startYear && { start: String(e.startYear) }), ...(e.endYear && { end: String(e.endYear) }),
+  })) ?? currentResume?.education ?? [];
+  const contact = currentResume ? {
+    email: p.email || undefined, phone: p.phone || undefined, location: p.location || undefined,
+    links: [p.linkedin, p.github, p.website].filter(Boolean),
+  } : undefined;
+  const resume = {
+    ...(currentResume || {}), ...resumePatch,
+    name: displayName || currentResume?.name || "",
+    contact: contact || currentResume?.contact || {},
+    experience: resumePatch.experience ?? currentResume?.experience ?? [],
+    education, projects: resumePatch.projects ?? currentResume?.projects,
+    skills: resumePatch.skills ?? currentResume?.skills,
+  };
+  return { profile: patch, resume };
 }
 async function saveProfile() {
   const btn = $('#profileForm button[type="submit"]');
   if (btn) btn.disabled = true;
   try {
-    await api("PUT", "/api/profile", collectProfile());
+    const saved = await api("PUT", "/api/profile", collectProfile());
+    if (saved?.profile || saved?.resume) S.profileData = { ...S.profileData, ...saved };
     S.profileDirty = false;
     $("#savebar")?.classList.remove("on");
     toast("Profile saved. Your agent uses it from the next form on.");
@@ -1596,6 +1735,363 @@ function addTag(box, v) {
   $("input", box).insertAdjacentHTML("beforebegin", String(tagChip(v)));
   $("input", box).placeholder = "";
   markDirty();
+}
+
+// ---------------------------------------------------------------------------
+// OpportunityOS workspace pages
+
+const pageHead = (eyebrow, title, lede, actions = "") => html`
+  <div class="head"><div><div class="eyebrow">${eyebrow}</div><h1 class="title">${title}</h1><p class="lede">${lede}</p></div>${actions}</div>`;
+const bytesLabel = (n) => n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / (1024 * 1024)).toFixed(1)} MB`;
+const dateLabel = (value) => value ? new Date(value).toLocaleString() : "—";
+
+async function viewDocuments() {
+  const id = ++S.renderId;
+  paint(id, html`${pageHead("CV & Documents", "Your documents", "Keep private CV versions, certificates, and transcripts on this machine. Uploaded files are not served from the public dashboard.")}<div class="stack">${skeleton(3)}</div>`);
+  let docs;
+  try { docs = await get("/api/documents"); } catch (e) { return paint(id, errorState(e)); }
+  paint(id, html`
+    ${pageHead("CV & Documents", "Your documents", "Keep private CV versions, certificates, and transcripts on this machine. Uploaded files are not served from the public dashboard.")}
+    <section class="card os-card">
+      <h2>Upload a document</h2><p class="muted">PDF or DOCX, up to 15 MB. Files are stored under your local OpenApply data directory.</p>
+      <form id="documentUpload" class="os-upload">
+        <label class="f"><span>Document</span><input class="input" type="file" name="file" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" required></label>
+        <label class="f"><span>Category</span><select class="input" name="category"><option value="cv">CV</option><option value="certificate">Certificate</option><option value="transcript">Transcript</option><option value="other">Other</option></select></label>
+        <button class="btn primary" type="submit">Upload privately</button>
+      </form><div id="uploadError" class="os-error" role="alert"></div>
+    </section>
+    <section class="section">
+      <div class="section-head"><h2>Saved documents</h2><span class="aside">${plural(docs.length, "document")}</span></div>
+      ${docs.length ? html`<div class="os-doc-grid">${docs.map((doc) => html`
+        <article class="card os-doc">
+          <div class="os-doc-icon">${icon("paper")}</div>
+          <div class="os-doc-main"><b>${doc.name}</b><span>${human(doc.category)} · ${doc.extension.toUpperCase()} · ${bytesLabel(doc.size)}</span><small>Added ${dateLabel(doc.createdAt)}${doc.isPrimary ? " · Primary CV" : ""}</small></div>
+          <div class="os-actions">
+            ${doc.category === "cv" && html`<button class="btn sm" data-action="primary-cv" data-id="${doc.id}" ${doc.isPrimary ? "disabled" : ""}>${doc.isPrimary ? "Primary CV" : "Set primary"}</button>
+              <button class="btn sm" data-action="import-cv" data-id="${doc.id}">Import as master</button>`}
+            <button class="btn sm" data-action="download-document" data-id="${doc.id}" data-name="${doc.name}">Download</button>
+            <button class="btn danger-ghost sm" data-action="delete-document" data-id="${doc.id}">Delete</button>
+          </div>
+        </article>`)}</div>` : html`<div class="empty"><h3>No documents yet</h3><p>Upload a CV to select it as the primary file or import its contents into the editable master resume.</p></div>`}
+    </section>`);
+}
+
+async function uploadDocumentForm(form) {
+  const file = form.elements.file.files[0];
+  if (!file) return toast("Choose a PDF or DOCX file first.", { err: true });
+  const button = $('button[type="submit"]', form);
+  const error = $("#uploadError");
+  button.disabled = true;
+  error.textContent = "";
+  try {
+    const response = await fetch("/api/documents", {
+      method: "POST",
+      headers: {
+        "X-OpenApply": "1", "Content-Type": "application/octet-stream",
+        "X-Document-Name": encodeURIComponent(file.name),
+        "X-Document-Category": form.elements.category.value,
+      },
+      body: file,
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data?.error || `${response.status} ${response.statusText}`);
+    toast("Document uploaded privately.");
+    await viewDocuments();
+  } catch (e) { error.textContent = e.message; }
+  finally { button.disabled = false; }
+}
+
+const OPPORTUNITY_TASKS = [
+  ["discovery", "Discovery"], ["research", "Research"], ["eligibility", "Eligibility"],
+  ["matching", "Matching"], ["cv-tailoring", "CV tailoring"], ["cover-letter", "Cover letter"],
+  ["application-preparation", "Application preparation"], ["deadline", "Deadline"],
+  ["quality-control", "Quality control"], ["assistant-chat", "AI Chat"],
+];
+
+async function viewDiscover() {
+  const id = ++S.renderId;
+  const q = S.route.params.q || "";
+  paint(id, html`${pageHead("Discover Opportunities", "Find your next opportunity", "Search OpenApply's local index or refresh it from the existing public job-board sources. Matching and details use the existing OpenApply engine.", html`<a class="btn" href="#/matches">View matches</a>`)}
+    <form class="toolbar" id="discoverForm">
+      <label class="sr" for="discoverQ">Search opportunities</label><input id="discoverQ" class="input grow" name="q" type="search" value="${q}" placeholder="Title, company, skills...">
+      <button class="btn primary" type="submit">Search</button><button class="btn" type="button" data-action="sync-opportunities">Sync jobs</button>
+    </form><div id="discoverResults">${skeleton(5)}</div>`);
+  const params = new URLSearchParams({ limit: "30" });
+  if (q) params.set("q", q);
+  let result;
+  try { result = await get(`/api/opportunities?${params}`); } catch (e) { $("#discoverResults").innerHTML = String(errorState(e)); return; }
+  if (id !== S.renderId) return;
+  const jobs = result.jobs || [];
+  $("#discoverResults").innerHTML = String(jobs.length ? html`
+    <p class="muted os-result-count">${plural(result.total, "open opportunity")}${q ? ` matching “${q}”` : ""}</p>
+    <div class="os-opportunities">${jobs.map((job) => html`<article class="card os-opportunity">
+      <div><div class="eyebrow">${job.company}</div><h2>${job.title}</h2><p>${[job.location, job.remote ? "Remote" : "", job.employmentType].filter(Boolean).join(" · ") || "Location not listed"}</p></div>
+      <div class="os-actions"><span class="chip">${job.ats}</span><button class="btn primary sm" data-action="open-opportunity" data-id="${job.id}">View details</button></div>
+    </article>`)}</div>` : html`<div class="empty"><h3>No opportunities found</h3><p>Try broader search terms or sync the job index. The index is populated from public job sources.</p><button class="btn" data-action="sync-opportunities">Sync jobs</button></div>`);
+}
+
+async function viewOpportunity() {
+  const id = ++S.renderId;
+  const jobId = S.route.params.id;
+  if (!jobId) return paint(id, html`${pageHead("Opportunity Details", "Choose an opportunity", "Select an opportunity from Discover to review its full posting and tracking status.")}<div class="empty"><h3>No opportunity selected</h3><a class="btn primary" href="#/discover">Discover opportunities</a></div>`);
+  paint(id, html`${pageHead("Opportunity Details", "Loading opportunity", "Loading the full posting from the OpenApply index.")}<div class="stack">${skeleton(3)}</div>`);
+  let result;
+  try { result = await get(`/api/opportunities/${enc(jobId)}`); } catch (e) { return paint(id, errorState(e)); }
+  const job = result.job;
+  const listingUrl = /^https?:\/\//i.test(job.url || "") ? job.url : "";
+  paint(id, html`
+    ${pageHead("Opportunity Details", job.title, `${job.company}${job.location ? ` · ${job.location}` : ""}`, html`<a class="btn" href="#/discover">Back to Discover</a>`)}
+    <div class="os-detail-grid">
+      <section class="card os-card">
+        <div class="os-meta"><span class="chip">${job.ats}</span>${job.remote && html`<span class="chip">Remote</span>`}${job.employmentType && html`<span class="chip">${job.employmentType}</span>`}</div>
+        <h2>Role description</h2><div class="os-description">${job.description || "No description is available yet."}</div>
+        ${listingUrl && html`<a class="btn" href="${listingUrl}" target="_blank" rel="noreferrer">Open original listing ${icon("ext")}</a>`}
+      </section>
+      <aside class="card os-card"><h2>Track this opportunity</h2>
+        <p class="muted">${result.application ? `Current status: ${human(result.application.status)}` : "Not in your application tracker yet."}</p>
+        ${result.application ? html`<a class="btn primary" href="#/pipeline">Open Applications Tracker</a>` : html`<button class="btn primary" data-action="save-opportunity" data-id="${job.id}">Save opportunity</button>`}
+        <p class="hint">OpenApply never submits automatically. Application preparation still requires your explicit review and approval.</p>
+      </aside>
+    </div>`);
+}
+
+async function viewAgents() {
+  const id = ++S.renderId;
+  paint(id, html`${pageHead("AI Agents", "Agent registry", "The agents are registered with clear responsibilities. Workflows are not enabled until their tools and safety checks are implemented.")}<div class="stack">${skeleton(4)}</div>`);
+  let agents, tasks;
+  try { [agents, tasks] = await Promise.all([get("/api/agents"), get("/api/agents/tasks")]); } catch (e) { return paint(id, errorState(e)); }
+  paint(id, html`${pageHead("AI Agents", "Agent registry", "The agents are registered with clear responsibilities. Workflows are not enabled until their tools and safety checks are implemented.")}
+    <div class="os-agent-grid">${agents.map((agent) => html`<article class="card os-agent">
+      <div class="os-agent-head"><h2>${agent.name}</h2><span class="chip warn">Registered · planned</span></div>
+      <p>${agent.responsibility}</p><small>${agent.operational ? "Operational" : "Workflow pending"}</small>
+    </article>`)}</div>
+    <section class="section"><div class="section-head"><h2>Recent tasks</h2><span class="aside">${plural(tasks.length, "task")}</span></div>
+      ${tasks.length ? html`<div class="card os-list">${tasks.map((task) => html`<div class="os-list-row"><div><b>${human(task.agentId)}</b><small>${dateLabel(task.createdAt)}</small>${task.error && html`<small class="os-error">${task.error}</small>`}</div><span class="chip warn">${human(task.status)}</span></div>`)}</div>` : html`<div class="empty compact"><h3>No agent tasks recorded</h3><p>Agent workflows are intentionally not presented as operational yet.</p></div>`}
+    </section>`);
+}
+
+function providerFormMarkup(provider = null) {
+  const automatic = !provider || provider.tasks.length === 0;
+  return html`<section class="card os-card"><div class="section-head"><h2>${provider ? "Edit provider" : "Add a provider"}</h2>${provider && html`<button class="btn ghost sm" type="button" data-action="cancel-provider">Cancel edit</button>`}</div>
+    <p class="muted">Credentials are encrypted on this server. Leave the secret field blank when editing to keep the saved credential.</p>
+    <form id="providerForm" data-id="${provider?.id || ""}" class="os-provider-form">
+      <div class="fgrid">
+        <label class="f"><span>Provider name</span><input class="input" name="name" required maxlength="100" value="${provider?.name || ""}" placeholder="Work Gemini"></label>
+        <label class="f"><span>Provider adapter</span><select class="input" name="kind">${[["gemini", "Google Gemini"], ["grok", "xAI Grok"], ["openai-compatible", "OpenAI-compatible"], ["ollama", "Ollama (local)"]].map(([value,label]) => html`<option value="${value}" ${provider?.kind === value ? "selected" : ""}>${label}</option>`)}</select></label>
+        <label class="f"><span>Model</span><input class="input" name="model" id="providerModel" list="providerModelOptions" required maxlength="120" value="${provider?.model || ""}" placeholder="Choose a provider, then load its models"></label>
+        <datalist id="providerModelOptions"></datalist>
+        <div class="full os-model-controls"><button class="btn sm" type="button" data-action="load-provider-models">Load available models</button><small id="modelLookupStatus" class="hint" role="status">Models are loaded from the selected provider using the key you enter or the saved key. The key is never returned by this lookup.</small></div>
+        <label class="f"><span>Priority (lower runs first)</span><input class="input" name="priority" type="number" min="0" max="1000" value="${provider?.priority ?? 1}" required></label>
+        <label class="f full"><span>Custom base URL (optional)</span><input class="input" name="baseUrl" type="url" value="${provider?.baseUrl || ""}" placeholder="https://..."></label>
+        <label class="f full"><span>${provider?.credentialConfigured ? "Replace credential (optional)" : "API credential"}</span><input class="input" name="credential" type="password" autocomplete="new-password" maxlength="4096" value="" placeholder="${provider?.credentialConfigured ? "Saved credential is masked; leave blank to keep it" : "Enter credential"}"></label>
+        <label class="check full"><input type="checkbox" name="enabled" ${provider?.enabled ? "checked" : ""}> Enable this provider</label>
+        <label class="check full"><input type="checkbox" name="autoAssign" ${automatic ? "checked" : ""}> Automatically share tasks across providers with automatic assignment</label>
+        <label class="f full" id="manualProviderTasks" ${automatic ? "hidden" : ""}><span>Manual task assignments</span><select class="input" name="tasks" multiple size="5">${OPPORTUNITY_TASKS.map(([value,label]) => html`<option value="${value}" ${(provider?.tasks || []).includes(value) ? "selected" : ""}>${label}</option>`)}</select><small class="hint">Explicit manual assignments override automatic routing for those tasks. Use Ctrl or Shift to select several tasks.</small></label>
+      </div>
+      <button class="btn primary" type="submit">Save provider settings</button><div class="os-error" id="providerError" role="alert"></div>
+    </form></section>`;
+}
+
+async function viewProviders(editId = "") {
+  const id = ++S.renderId;
+  paint(id, html`${pageHead("AI Provider Settings", "AI providers", "Loading local provider settings.")}<div class="stack">${skeleton(3)}</div>`);
+  let providers, assignments;
+  try { [providers, assignments] = await Promise.all([get("/api/providers"), get("/api/providers/assignments")]); } catch (e) { return paint(id, errorState(e)); }
+  if (id !== S.renderId) return;
+  const editing = providers.find(p => p.id === editId);
+  paint(id, html`  ${pageHead("AI Provider Settings", "AI providers", "By default, tasks are distributed across enabled providers in priority order, with the others used as fallbacks. Set specific tasks on a provider to manually override routing for those tasks. Multiple keys do not automatically improve speed or accuracy.")}
+    ${providerFormMarkup(editing)}
+    <section class="section"><div class="section-head"><h2>Configured providers</h2><span class="aside">${plural(providers.length, "provider")}</span></div>
+      ${providers.length ? html`<div class="os-provider-list">${providers.map((provider) => html`<article class="card os-provider">
+        <div><div class="os-agent-head"><h3>${provider.name}</h3><span class="chip ${provider.enabled ? "" : "warn"}">${provider.enabled ? "Enabled" : "Disabled"}</span></div>
+          <p>${human(provider.kind)} · ${provider.model} · priority ${provider.priority}</p>
+          <small>${provider.credentialConfigured ? `Credential ${provider.credentialMasked}` : "No credential configured"} · ${provider.tasks.length ? `manual tasks: ${provider.tasks.map(human).join(", ")}` : "automatic task routing"}</small>
+          ${provider.lastError && html`<small class="os-error">Last error: ${provider.lastError}</small>`}
+        </div><div class="os-actions"><button class="btn sm" data-action="edit-provider" data-id="${provider.id}">Edit</button><button class="btn danger-ghost sm" data-action="delete-provider" data-id="${provider.id}">Remove</button></div>
+      </article>`)}</div>` : html`<div class="empty compact"><h3>No providers configured</h3><p>Ollama can be configured locally without an API credential. Other providers require an API key to be enabled.</p></div>`}
+    </section>
+    <section class="section"><div class="section-head"><h2>Task routing</h2><span class="aside">Priority-ordered fallbacks</span></div>
+      <div class="card os-list">${OPPORTUNITY_TASKS.map(([task, label]) => {
+        const assigned = assignments[task] || [];
+        return html`<div class="os-list-row"><div><b>${label}</b><small>${assigned.map((provider, i) => `${i === 0 ? "Primary" : `Fallback ${i}`} · ${provider.name} (${provider.mode})`).join(" → ") || "No enabled provider assigned"}</small></div></div>`;
+      })}</div>
+    </section>`);
+}
+
+async function saveProviderForm(form) {
+  const values = new FormData(form);
+  const input = {
+    name: String(values.get("name") || "").trim(),
+    kind: values.get("kind"), model: String(values.get("model") || "").trim(),
+    baseUrl: String(values.get("baseUrl") || "").trim() || undefined,
+    priority: Number(values.get("priority")), enabled: values.get("enabled") === "on",
+    tasks: form.elements.autoAssign.checked ? [] : [...form.elements.tasks.selectedOptions].map((o) => o.value),
+    credential: String(values.get("credential") || "").trim() || undefined,
+  };
+  const path = form.dataset.id ? `/api/providers/${enc(form.dataset.id)}` : "/api/providers";
+  const method = form.dataset.id ? "PUT" : "POST";
+  const button = $('button[type="submit"]', form);
+  button.disabled = true;
+  try { await api(method, path, input); toast("Provider settings saved. The credential never leaves the server response."); await viewProviders(); }
+  catch (e) { $("#providerError").textContent = e.message; }
+  finally { button.disabled = false; }
+}
+
+async function loadProviderModels(button) {
+  const form = button.closest("#providerForm");
+  if (!form) return;
+  const status = $("#modelLookupStatus", form);
+  const options = $("#providerModelOptions", form);
+  const input = $("#providerModel", form);
+  const payload = {
+    ...(form.dataset.id && { providerId: form.dataset.id }),
+    kind: form.elements.kind.value,
+    baseUrl: String(form.elements.baseUrl.value || "").trim() || undefined,
+    credential: String(form.elements.credential.value || "").trim() || undefined,
+  };
+  button.disabled = true;
+  status.textContent = "Loading models from the provider…";
+  options.replaceChildren();
+  try {
+    const result = await post("/api/providers/models", payload);
+    const prefixes = {
+      "Free tier available": "FREE ·",
+      "Paid tier only": "PAID ·",
+      "Paid usage-based": "PAID ·",
+      "Free / local": "FREE · LOCAL ·",
+      "Provider pricing": "CHECK PRICING ·",
+    };
+    for (const model of result.models) {
+      const option = document.createElement("option");
+      option.value = model.id;
+      option.label = `${prefixes[model.pricing] || ""} ${model.name}`;
+      options.append(option);
+    }
+    status.textContent = result.models.length
+      ? `${result.models.length} model${result.models.length === 1 ? "" : "s"} available for this provider key. Free-tier access has account limits; check provider pricing for current terms.`
+      : "No text-generation models were returned for this provider key.";
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+S.chatMessages = S.chatMessages || [];
+async function viewChat() {
+  const id = ++S.renderId;
+  paint(id, html`${pageHead("AI Chat", "Ask OpportunityOS", "Ask general questions or prepare a draft answer for your review. Chat never submits applications or changes your profile or application packs.")}<div class="stack">${skeleton(2)}</div>`);
+  let providers, jobs;
+  try { [providers, jobs] = await Promise.all([get("/api/providers"), get("/api/opportunities?limit=50")]); }
+  catch (e) { return paint(id, errorState(e)); }
+  if (id !== S.renderId) return;
+  const enabled = providers.filter(provider => provider.enabled);
+  paint(id, html`${pageHead("AI Chat", "Ask OpportunityOS", "Ask general questions or prepare a draft answer for your review. Chat never submits applications or changes your profile or application packs.")}
+    <section class="card os-chat">
+      <div class="os-chat-toolbar">
+        <label class="f os-chat-job"><span>Optional opportunity context</span>
+          <select class="input" id="chatJob"><option value="">General question (no job context)</option>${(jobs.jobs || []).map(job => html`<option value="${job.id}" ${S.chatJobId === job.id ? "selected" : ""}>${job.company} · ${job.title}</option>`)}</select>
+        </label>
+        <label class="check os-chat-consent"><input type="checkbox" id="chatIncludeProfile" ${S.chatIncludeProfile ? "checked" : ""}> Include my saved profile and master resume</label>
+        <button class="btn sm" type="button" data-action="chat-clear" ${S.chatMessages.length ? "" : "disabled"}>New chat</button>
+      </div>
+      <p class="hint">Your profile/resume is sent only if you opt in for this chat. The selected job's public posting is included when selected. The conversation remains in this page's memory only.</p>
+      ${!enabled.length && html`<div class="banner os-chat-warning"><b>No AI provider is enabled.</b><span>Configure an encrypted Gemini, Grok, OpenAI-compatible, or local Ollama provider in <a href="#/providers">AI Provider Settings</a>.</span></div>`}
+      <div class="os-chat-messages" id="chatMessages" aria-live="polite">
+        ${S.chatMessages.length ? S.chatMessages.map((message, index) => html`<article class="os-chat-message ${message.role === "assistant" ? "assistant" : "user"}">
+          <div class="os-chat-message-head"><b>${message.role === "assistant" ? "OpportunityOS" : "You"}</b>${message.provider && html`<small>${message.provider}</small>`}</div>
+          <p>${message.content}</p>
+          ${message.role === "assistant" && html`<button class="btn sm" data-action="copy" data-text="${message.content}" data-msg="Draft copied. Review and paste it yourself; chat does not fill or submit forms.">Copy draft</button>`}
+        </article>`) : html`<div class="empty compact"><h3>What can I help with?</h3><p>Ask a general question, or include a job and optionally your saved profile to get help preparing a truthful answer draft.</p></div>`}
+        ${S.chatError && html`<div class="os-error" role="alert">${S.chatError}</div>`}
+        ${S.chatSending && html`<div class="os-chat-pending" role="status"><span class="spin"></span> Asking the configured provider…</div>`}
+      </div>
+      <form id="chatForm" class="os-chat-form">
+        <label class="sr" for="chatInput">Your question</label>
+        <textarea class="input" id="chatInput" name="message" rows="3" maxlength="5000" placeholder="${enabled.length ? "Ask a question or request a draft answer…" : "Enable a provider first to start chatting."}" required ${enabled.length ? "" : "disabled"}></textarea>
+        <button class="btn primary" type="submit" ${enabled.length && !S.chatSending ? "" : "disabled"}>${S.chatSending ? "Waiting…" : "Send"}</button>
+      </form>
+      ${enabled.length && html`<small class="muted">Provider routing follows your automatic task assignments and priority fallbacks.</small>`}
+    </section>`);
+  const transcript = $("#chatMessages");
+  if (transcript) transcript.scrollTop = transcript.scrollHeight;
+}
+
+async function sendChat(form) {
+  const input = form.elements.message;
+  const content = input.value.trim();
+  if (!content || S.chatSending) return;
+  S.chatJobId = $("#chatJob")?.value || "";
+  S.chatIncludeProfile = $("#chatIncludeProfile")?.checked || false;
+  S.chatMessages.push({ role: "user", content });
+  S.chatError = "";
+  S.chatSending = true;
+  await viewChat();
+  try {
+    const response = await post("/api/chat", {
+      messages: S.chatMessages.filter(message => !message.error).slice(-8).map(({ role, content }) => ({ role, content })),
+      ...(S.chatJobId && { jobId: S.chatJobId }),
+      includeProfile: S.chatIncludeProfile,
+    });
+    S.chatMessages.push({ role: "assistant", content: response.answer, provider: response.provider });
+  } catch (error) {
+    S.chatError = error.message;
+    S.chatMessages.push({ role: "assistant", content: `I couldn't answer this request: ${error.message}`, error: true });
+  } finally {
+    S.chatSending = false;
+    await viewChat();
+  }
+}
+
+async function viewActivity() {
+  const id = ++S.renderId;
+  paint(id, html`${pageHead("Activity Logs", "Recent activity", "A local timeline of OpenApply and OpportunityOS changes. Provider credentials are never included in these summaries.")}<div class="stack">${skeleton(4)}</div>`);
+  let events;
+  try { events = await get("/api/activity?limit=200"); } catch (e) { return paint(id, errorState(e)); }
+  paint(id, html`${pageHead("Activity Logs", "Recent activity", "A local timeline of OpenApply and OpportunityOS changes. Provider credentials are never included in these summaries.")}
+    ${events.length ? html`<div class="card os-list">${events.map((event) => html`<article class="os-list-row"><div><b>${event.summary}</b><small>${human(event.kind)} · ${dateLabel(event.createdAt)}</small></div></article>`)}</div>` : html`<div class="empty"><h3>No activity yet</h3><p>Profile edits, document changes, provider updates, and job activity will appear here.</p></div>`}`);
+}
+
+async function viewNotifications() {
+  const id = ++S.renderId;
+  paint(id, html`${pageHead("Notifications", "Notifications", "Local reminders and updates. Nothing is sent to a third-party notification service.")}<div class="stack">${skeleton(3)}</div>`);
+  let items;
+  try { items = await get("/api/notifications"); } catch (e) { return paint(id, errorState(e)); }
+  paint(id, html`${pageHead("Notifications", "Notifications", "Local reminders and updates. Nothing is sent to a third-party notification service.")}
+    ${items.length ? html`<div class="card os-list">${items.map((item) => html`<article class="os-list-row ${item.read ? "is-read" : ""}">
+      <div><b>${item.title}</b><p>${item.message}</p><small>${dateLabel(item.createdAt)}</small></div>
+      ${!item.read && html`<button class="btn sm" data-action="notification-read" data-id="${item.id}">Mark read</button>`}
+    </article>`)}</div>` : html`<div class="empty"><h3>You're all caught up</h3><p>There are no stored notifications yet.</p></div>`}`);
+}
+
+async function viewSettings() {
+  const id = ++S.renderId;
+  let settings;
+  try { settings = await get("/api/settings"); } catch (e) { return paint(id, errorState(e)); }
+  paint(id, html`${pageHead("General Settings", "Preferences", "Settings are saved locally and can be changed at any time.")}
+    <form id="settingsForm" class="card os-card os-settings">
+      <label class="f"><span>Theme</span><select class="input" name="theme">${["system", "light", "dark"].map(v => html`<option value="${v}" ${settings.theme === v ? "selected" : ""}>${human(v)}</option>`)}</select></label>
+      <label class="check"><input type="checkbox" name="syncOnLaunch" ${settings.syncOnLaunch ? "checked" : ""}> Start job synchronization when the dashboard starts</label>
+      <label class="check"><input type="checkbox" name="showSalary" ${settings.showSalary ? "checked" : ""}> Show salary information in opportunity lists</label>
+      <button class="btn primary" type="submit">Save preferences</button><div id="settingsError" class="os-error" role="alert"></div>
+    </form>`);
+}
+
+async function viewSecurity() {
+  const id = ++S.renderId;
+  paint(id, html`${pageHead("Security & Privacy", "Your data stays local", "Review how this local application stores profile information, documents, and AI provider credentials.")}<div class="stack">${skeleton(3)}</div>`);
+  let security;
+  try { security = await get("/api/security"); } catch (e) { return paint(id, errorState(e)); }
+  paint(id, html`${pageHead("Security & Privacy", "Your data stays local", "Review how this local application stores profile information, documents, and AI provider credentials.")}
+    <div class="os-agent-grid">
+      ${[
+        ["Local-first storage", security.localOnly ? "Enabled" : "Unavailable", "Profile and application data are persisted on this computer."],
+        ["Telemetry", security.telemetryEnabled ? "Enabled" : "Disabled", "OpportunityOS does not send telemetry."],
+        ["Uploaded documents", security.uploadedDocumentsPublic ? "Public" : "Private", "Documents are stored outside the static dashboard and downloaded only through the loopback API."],
+        ["Provider encryption", security.credentialEncryption, security.masterKeyConfigured ? "Master key is available to this server." : "No valid local master key is configured. Run npm run setup:security, then retry saving provider API credentials."],
+      ].map(([title,value,detail]) => html`<article class="card os-agent"><div class="os-agent-head"><h2>${title}</h2><span class="chip ${value === "Private" || value === "Disabled" || value === "Enabled" || value === "AES-256-GCM" ? "" : "warn"}">${value}</span></div><p>${detail}</p></article>`)}
+    </div>
+    <section class="card os-card os-security-note"><h2>Application safety</h2><p>${security.browserAutomation}</p><p>AI provider requests send only the prompt needed for the assigned task. Never include information you do not want to share with that provider.</p><a class="btn" href="#/providers">Review provider settings</a></section>`);
 }
 
 // ---------------------------------------------------------------------------
@@ -2122,7 +2618,7 @@ document.addEventListener("keydown", async (e) => {
   const k = e.key;
   if (gPending && Date.now() - gPending < 1200) {
     gPending = 0;
-    const map = { t: "today", b: "scoreboard", r: "review", w: "answers", m: "matches", o: "outreach", p: "pipeline", s: "search", f: "profile" };
+    const map = { t: "today", b: "scoreboard", r: "review", w: "answers", m: "matches", o: "outreach", p: "pipeline", s: "search", f: "profile", c: "documents", i: "discover", d: "opportunity", a: "agents", v: "providers", h: "chat", l: "activity", n: "notifications", e: "settings", u: "security" };
     if (map[k]) { e.preventDefault(); closeDrawer(); go(map[k]); }
     return;
   }
@@ -2217,6 +2713,75 @@ document.addEventListener("click", async (e) => {
       markDirty();
       break;
     }
+    case "record-add": {
+      const box = a.closest("[data-record-list]");
+      const row = $("template", box)?.content.firstElementChild?.cloneNode(true);
+      if (row) { $(".record-items", box).append(row); markDirty(); $("[data-field]", row)?.focus(); }
+      break;
+    }
+    case "record-remove": {
+      a.closest(".record-row")?.remove();
+      markDirty();
+      break;
+    }
+    case "open-opportunity": go("opportunity", { id: a.dataset.id }); break;
+    case "save-opportunity":
+      try { await post(`/api/opportunities/${enc(a.dataset.id)}/save`); toast("Opportunity saved to your tracker."); go("pipeline"); }
+      catch (err) { toast(err.message, { err: true }); }
+      break;
+    case "sync-opportunities":
+      syncNow();
+      break;
+    case "primary-cv":
+      try { await post(`/api/documents/${enc(a.dataset.id)}/primary`); toast("Primary CV updated."); await viewDocuments(); }
+      catch (err) { toast(err.message, { err: true }); }
+      break;
+    case "import-cv":
+      try { await post(`/api/documents/${enc(a.dataset.id)}/import`); toast("CV imported into the master resume. Review the parsed fields."); go("profile"); }
+      catch (err) { toast(err.message, { err: true }); }
+      break;
+    case "delete-document": {
+      const confirm = await confirmModal({ title: "Delete this document?", body: html`<p>This permanently deletes the locally stored file. The action cannot be undone.</p>`, ok: "Delete document", cancel: "Keep it", danger: true });
+      if (confirm.ok) {
+        try { await api("DELETE", `/api/documents/${enc(a.dataset.id)}`); toast("Document deleted."); await viewDocuments(); }
+        catch (err) { toast(err.message, { err: true }); }
+      }
+      break;
+    }
+    case "download-document":
+      try {
+        const response = await fetch(`/api/documents/${enc(a.dataset.id)}/download`, { headers: { "X-OpenApply": "1" } });
+        if (!response.ok) {
+          const data = await response.json().catch(() => null);
+          throw new Error(data?.error || `${response.status} ${response.statusText}`);
+        }
+        const blob = await response.blob();
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url; link.download = a.dataset.name || "document";
+        document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch (err) { toast(err.message, { err: true }); }
+      break;
+    case "edit-provider": await viewProviders(a.dataset.id); break;
+    case "cancel-provider": await viewProviders(); break;
+    case "delete-provider": {
+      const confirm = await confirmModal({ title: "Remove this provider?", body: html`<p>The provider configuration and its encrypted credential will be removed.</p>`, ok: "Remove provider", cancel: "Keep it", danger: true });
+      if (confirm.ok) {
+        try { await api("DELETE", `/api/providers/${enc(a.dataset.id)}`); toast("Provider removed."); await viewProviders(); }
+        catch (err) { toast(err.message, { err: true }); }
+      }
+      break;
+    }
+    case "notification-read":
+      try { await post(`/api/notifications/${enc(a.dataset.id)}/read`, { read: true }); await viewNotifications(); }
+      catch (err) { toast(err.message, { err: true }); }
+      break;
+    case "chat-clear":
+      S.chatMessages = []; S.chatError = ""; S.chatJobId = ""; S.chatIncludeProfile = false; await viewChat();
+      break;
+    case "load-provider-models":
+      await loadProviderModels(a);
+      break;
     case "profile-reset": S.profileDirty = false; viewProfile(); break;
   }
   if (e.target.closest("[data-tab]")) { /* handled below */ }
@@ -2264,6 +2829,14 @@ document.addEventListener("input", (e) => {
 document.addEventListener("change", (e) => {
   const el = e.target;
   if (el.closest("#profileForm")) { markDirty(); return; }
+  if (el.name === "autoAssign" && el.closest("#providerForm")) {
+    $("#manualProviderTasks").hidden = el.checked;
+    return;
+  }
+  if (el.name === "kind" && el.closest("#providerForm")) {
+    $("#providerModelOptions").replaceChildren();
+    $("#modelLookupStatus").textContent = "Provider changed. Load models to get the choices available to this provider.";
+  }
   if (el.dataset.action === "set-status") return setStatus(el.dataset.id, el.value);
   if (el.dataset.action === "out-status") return updateOutreach(el.dataset.id, { status: el.value }, `Marked ${OUT_LABEL[el.value].toLowerCase()}.`);
   const b = el.dataset.bind;
@@ -2288,6 +2861,24 @@ document.addEventListener("focusout", (e) => {
 });
 document.addEventListener("submit", (e) => {
   if (e.target.id === "profileForm") { e.preventDefault(); saveProfile(); }
+  if (e.target.id === "documentUpload") { e.preventDefault(); uploadDocumentForm(e.target); }
+  if (e.target.id === "providerForm") { e.preventDefault(); saveProviderForm(e.target); }
+  if (e.target.id === "chatForm") { e.preventDefault(); sendChat(e.target); }
+  if (e.target.id === "settingsForm") {
+    e.preventDefault();
+    const form = e.target;
+    const settings = {
+      theme: form.elements.theme.value,
+      syncOnLaunch: form.elements.syncOnLaunch.checked,
+      showSalary: form.elements.showSalary.checked,
+    };
+    api("PUT", "/api/settings", settings).then(saved => {
+      S.settings = saved;
+      document.documentElement.dataset.theme = saved.theme === "system" ? "" : saved.theme;
+      toast("Preferences saved.");
+    }).catch(err => { $("#settingsError").textContent = err.message; });
+  }
+  if (e.target.id === "discoverForm") { e.preventDefault(); const q = $("#discoverQ").value.trim(); go("discover", q ? { q } : undefined); }
   if (e.target.id === "searchForm") { e.preventDefault(); const q = $("#sq").value.trim(); go("search", q ? { q } : undefined); }
   if (e.target.id === "globalSearch") { e.preventDefault(); const q = $("#q").value.trim(); $("#q").blur(); closeDrawer(); go("search", q ? { q } : undefined); }
 });

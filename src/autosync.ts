@@ -3,6 +3,7 @@ import { mkdirSync, openSync, closeSync } from "node:fs";
 import { join } from "node:path";
 import { getDb, kvGet, kvGetJson, kvSetJson, LAST_FULL_SYNC_KEY } from "./db.js";
 import { home, pkgRoot } from "./paths.js";
+import { appSettings } from "./opportunityos/settings.js";
 
 /**
  * Daily index refresh from the dashboard process (the LaunchAgent keeps it alive). A timer checks the index age;
@@ -41,7 +42,9 @@ export interface AutoSyncHandle {
 
 /** Only the main dashboard (default port, which a second one cannot bind) syncs on its own, unless OPENAPPLY_AUTOSYNC=1. */
 export function autoSyncWanted(port: number, env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.OPENAPPLY_AUTOSYNC === "1" || (port === DEFAULT_PORT && env.OPENAPPLY_AUTOSYNC !== "0");
+  if (env.OPENAPPLY_AUTOSYNC === "1") return true;
+  if (env.OPENAPPLY_AUTOSYNC === "0") return false;
+  return port === DEFAULT_PORT && appSettings().syncOnLaunch;
 }
 
 /** True while an auto-sync child holds a lock younger than LOCK_TTL_MS (any process on this OPENAPPLY_HOME). */

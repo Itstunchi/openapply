@@ -18,6 +18,8 @@ export const paths = {
   /** One folder per job: packs/<jobId>/resume.pdf, cover-letter.pdf, pack.json */
   get packs() { return join(home(), "packs"); },
   get screenshots() { return join(home(), "screenshots"); },
+  /** Private uploaded originals; files are never served from the static dashboard. */
+  get documents() { return join(home(), "documents"); },
   /** Persistent Chromium profile so ATS logins/cookies survive between runs. */
   get browserProfile() { return join(home(), "browser-profile"); },
   /** User-added boards, merged over the bundled data/boards.json. */
@@ -25,7 +27,7 @@ export const paths = {
 };
 
 export function ensureHome(): void {
-  for (const d of [home(), paths.packs, paths.screenshots, paths.browserProfile]) {
+  for (const d of [home(), paths.packs, paths.screenshots, paths.browserProfile, paths.documents]) {
     mkdirSync(d, { recursive: true });
   }
 }

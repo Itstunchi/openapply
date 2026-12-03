@@ -3,6 +3,17 @@ dist
 .DS_Store
 *.log
 test/.tmp
+.env
+.env.*
+!.env.example
+.openapply/
+private/
+secrets/
+documents/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
 scripts/seed-candidates/local-slugs.json
 
 # Private working notes and personal strategy files stay out of the public tree.
